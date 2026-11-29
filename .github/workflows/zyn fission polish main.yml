@@ -1,4 +1,5 @@
-name: Build Windows 32-bit
+name: Build Windows 32-bit (stage 32, no network port)
+# stage 32 — plugin and editor open no OSC / UDP port (no Windows Firewall prompt)
 
 on:
   workflow_dispatch:
@@ -6501,6 +6502,72 @@ jobs:
           print('stage 30 patches applied')
           PYEOF
 
+      - name: Stage 31 (plugin and editor open no network port)
+        run: |
+          cd zynaddsubfx-3.0.3
+          python3 - <<'PYEOF'
+          def rd(p):
+              return open(p).read()
+
+          def wr(p, s):
+              open(p, 'w').write(s)
+
+          def sub1(path, old, new, n=1):
+              s = rd(path)
+              c = s.count(old)
+              assert c == n, (path, old[:80], c)
+              wr(path, s.replace(old, new))
+
+          # The standalone exe already sets this flag. The plugin never did, so the
+          # plugin still called lo_server_new and Windows Firewall asked on every load.
+          # Default is now on: nothing opens a UDP port unless it opts back in.
+          MC = 'src/Misc/MiddleWare.cpp'
+          sub1(MC,
+               'int zyn_no_osc_server = 0;   // ZYNNM XT: 1 = this program opens no network port (standalone exe)\n',
+               'int zyn_no_osc_server = 1;   // ZYNNM XT: 1 = this program opens no network port\n')
+          sub1(MC,
+               '    if(zyn_no_osc_server)\n        server = NULL;   // the editor of the standalone exe lives in this process: no network port is needed\n',
+               '    if(zyn_no_osc_server) {\n'
+               '        server = NULL;   // no UDP socket, so Windows Firewall is not asked\n'
+               '        fprintf(stderr, "lo server not started (no network port)\\n");\n'
+               '    }\n')
+          # never created, so never freed (freeing a server that was not opened crashes on exit)
+          sub1(MC,
+               '    if(server)\n        lo_server_free(server);\n',
+               '    server = NULL;   // ZYNNM XT: no OSC server was opened, so there is no socket to close\n')
+
+          # plugin: set the flag again right before MiddleWare is built
+          PC = 'src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp'
+          sub1(PC, '#include <lo/lo.h>\n#include <atomic>\n#include <string.h>\n',
+               '#include <lo/lo.h>\n#include <atomic>\n#include <string.h>\n'
+               'extern int zyn_no_osc_server;   // MiddleWare.cpp: 1 = do not open a UDP port\n')
+          sub1(PC,
+               'middleware = new zyn::MiddleWare(std::move(synth), &config);\n        middleware->setHostNotify(&ZynAddSubFX::hostNotifyThunk, this);',
+               'zyn_no_osc_server = 1;   // no UDP socket: Windows Firewall is not asked\n'
+               '\tmiddleware = new zyn::MiddleWare(std::move(synth), &config);\n'
+               '        middleware->setHostNotify(&ZynAddSubFX::hostNotifyThunk, this);')
+
+          # editor program: it also listened on a UDP port (second firewall prompt when the window opens)
+          sub1('src/UI/guimain.cpp',
+               '    //Startup Liblo Link\n'
+               '    if(uri) {\n'
+               '        server = zyn_lo_server_loopback(NULL, liblo_error_cb);\n'
+               '        lo_server_add_method(server, NULL, NULL, handler_function, 0);\n'
+               '        sendtourl = uri;\n'
+               '    }\n'
+               '    fprintf(stderr, "ext client running on %d\\n", lo_server_get_port(server));\n',
+               '    // ZYNNM XT: the editor does not open a UDP port either\n'
+               '    server = NULL;\n'
+               '    if(uri)\n'
+               '        sendtourl = uri;\n'
+               '    fprintf(stderr, "ext client: no network port\\n");\n')
+
+          sub1('DPF/distrho/src/DistrhoPluginVST.cpp',
+               'ZYNNM XT build stage 24b: automation routing, 64 slots',
+               'ZYNNM XT build stage 31: no network port')
+          print('stage 31 patches applied')
+          PYEOF
+
       - name: Configure
         run: |
           cd zynaddsubfx-3.0.3
@@ -6652,7 +6719,7 @@ jobs:
               fi
             done
           done
-          echo "ZYNNM XT build: stage 24b (automation routing, 64 slots)" > out/BUILD-INFO.txt
+          echo "ZYNNM XT build: stage 31 (no network port)" > out/BUILD-INFO.txt
           mv out/zynaddsubfx.exe "out/ZYNNM XT.exe"
           if [ -f out/vst/ZynAddSubFX.dll ]; then mv out/vst/ZynAddSubFX.dll "out/vst/ZYNNM XT.dll"; fi
           if [ -f out/vst/zynaddsubfx-ext-gui.exe ]; then mv out/vst/zynaddsubfx-ext-gui.exe out/vst/ZYNNM-XT-editor.exe; fi
