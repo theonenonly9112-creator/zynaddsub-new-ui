@@ -1,0 +1,206 @@
+--- a/src/UI/UnifiedShell.cpp
++++ b/src/UI/UnifiedShell.cpp
+@@ -11,6 +11,7 @@
+ #include "EnvelopeUI.h"
+ #include "Fl_Osc_Pane.H"
+ #include "Fl_Osc_Check.H"
++#include "ArpPanel.h"
+ #include <FL/Fl.H>
+ #include <FL/Fl_Box.H>
+ #include <FL/Fl_Button.H>
+@@ -50,9 +51,11 @@
+ const int MENU_H = 25, SEL_H = 34, PAD = 8;
+ const int SLOT1_X = PAD + 540 + PAD;   // ADD voice window sits right of the ADD global window
+ 
+-Fl_Group  *g_pages[5]  = {0, 0, 0, 0, 0};
++Fl_Group  *g_pages[6]  = {0, 0, 0, 0, 0, 0};
++Fl_Button *g_seqbtn[4] = {0, 0, 0, 0};     // sub tabs of the SEQUENCE page (0 = ARPEGGIATOR)
++Fl_Group  *g_seqpanel[4] = {0, 0, 0, 0};   // the panel of every sub tab
+ Fl_Window *g_panelw    = 0;     // the 16 part panel (PANEL tab)
+-Fl_Button *g_tabs[5]   = {0, 0, 0, 0, 0};
++Fl_Button *g_tabs[6]   = {0, 0, 0, 0, 0, 0};
+ Fl_Button *g_engbtn[5] = {0, 0, 0, 0, 0};   // ADD, SUB, PAD, OSCILLATOR, RESONANCE
+ Fl_Box    *g_engnote = 0;                  // text box of the ENGINES page (shows hints)
+ Fl_Check_Button *g_engon[3] = {0, 0, 0};   // "engine on" ticks next to the engine buttons
+@@ -444,7 +447,7 @@
+ 
+ void show_page(int n)
+ {
+-    for(int i = 0; i < 5; ++i) {
++    for(int i = 0; i < 6; ++i) {
+         if(g_pages[i]) {
+             if(i == n)
+                 g_pages[i]->show();
+@@ -468,6 +471,28 @@
+         g_pages[n]->window()->redraw();
+ }
+ 
++// SEQUENCE page: show the panel of one sub tab
++void seq_show_sub(int n)
++{
++    for(int i = 0; i < 4; ++i) {
++        if(g_seqpanel[i]) {
++            if(i == n)
++                g_seqpanel[i]->show();
++            else
++                g_seqpanel[i]->hide();
++        }
++        if(g_seqbtn[i])
++            g_seqbtn[i]->value(i == n ? 1 : 0);
++    }
++    if(g_pages[5])
++        g_pages[5]->redraw();
++}
++
++void seq_sub_cb(Fl_Widget *, void *d)
++{
++    seq_show_sub((int)(intptr_t)d);
++}
++
+ void tab_cb(Fl_Widget *, void *d)
+ {
+     show_page((int)(intptr_t)d);
+@@ -1035,10 +1060,11 @@
+     logo->labelsize(18);
+     logo->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+ 
+-    static const char *names[5] = {"ENGINES", "FX", "MATRIX", "GLOBAL", "PANEL"};
++    static const char *names[6] = {"ENGINES", "FX", "MATRIX", "GLOBAL", "PANEL", "SEQUENCE"};
+     const int ntabs = big ? 5 : 4;
+-    for(int i = 0; i < ntabs; ++i) {
+-        Fl_Button *b = new Fl_Button(250 + i * 116, bar_y + 4, 110, TAB_H - 8, names[i]);
++    for(int k = 0; k <= ntabs; ++k) {          // the SEQUENCE tab (index 5) always comes last
++        const int i = (k < ntabs) ? k : 5;
++        Fl_Button *b = new Fl_Button(250 + k * 116, bar_y + 4, 110, TAB_H - 8, names[i]);
+         b->type(FL_RADIO_BUTTON);
+         b->box(FL_FLAT_BOX);
+         b->down_box(FL_FLAT_BOX);
+@@ -1054,6 +1080,7 @@
+ 
+     for(int i = 0; i < ntabs; ++i)
+         g_pages[i] = make_page(page_y, page_h, (big && (i == 0 || i == 2)) || i == 1 || i == 3 || i == 4);
++    g_pages[5] = make_page(page_y, page_h, false);     // SEQUENCE
+     g_engine = big ? g_pages[0] : 0;
+     g_matrix = big ? g_pages[2] : 0;
+     g_matrix_y = page_y + PAD;
+@@ -1256,6 +1283,28 @@
+         }
+     }
+ 
++    // SEQUENCE page: sub tabs on top (ARPEGGIATOR for now), the panel of the chosen sub tab below
++    if(g_pages[5]) {
++        g_pages[5]->begin();
++        Fl_Button *sb = new Fl_Button(PAD, page_y + 2, 150, SEL_H, "ARPEGGIATOR");
++        sb->type(FL_RADIO_BUTTON);
++        sb->box(FL_FLAT_BOX);
++        sb->down_box(FL_FLAT_BOX);
++        sb->color(fl_rgb_color(22, 30, 40));
++        sb->selection_color(fl_rgb_color(0, 128, 76));
++        sb->labelcolor(fl_rgb_color(215, 240, 230));
++        sb->labelfont(FL_HELVETICA_BOLD);
++        sb->labelsize(14);
++        sb->clear_visible_focus();
++        sb->callback(seq_sub_cb, (void *)(intptr_t)0);
++        g_seqbtn[0] = sb;
++        const int apw = (WIN_W - 2 * PAD) < 760 ? (WIN_W - 2 * PAD) : 760;
++        g_seqpanel[0] = new ArpPanel(PAD, page_y + SEL_H + 10, apw, 236, ui->osc);
++        g_pages[5]->end();
++        themify(g_seqpanel[0], 1);
++        seq_show_sub(0);
++    }
++
+     // FX page: system / insertion effects on the left, the part's 3 insert effects on the right
+     if(fxtabs)
+         move_into(g_pages[1], fxtabs, PAD, page_y + PAD);
+--- /dev/null
++++ b/src/UI/ArpPanel.h
+@@ -0,0 +1,89 @@
++#pragma once
++// ZYNNM XT: SEQUENCE tab > ARPEGGIATOR sub tab.
++// The controls are the usual OSC widgets: they show the value the synth has and send every change to it.
++// The ports live on the master (see Master.cpp): /Parp_enabled /Parp_interval /Parp_step /Parp_octaves
++// /Parp_channel /Parp_bpm. Header only: it is compiled inside UnifiedShell.cpp, so there is no new .cpp file.
++#include <FL/Fl.H>
++#include <FL/Fl_Box.H>
++#include <FL/Fl_Menu_Item.H>
++#include <FL/Fl_Counter.H>
++#include <FL/fl_draw.H>
++#include "Fl_Osc_Pane.H"
++#include "Fl_Osc_Check.H"
++#include "Fl_Osc_Choice.H"
++#include "Fl_Osc_Counter.H"
++
++class ArpPanel : public Fl_Osc_Group
++{
++public:
++    ArpPanel(int X, int Y, int W, int H, Fl_Osc_Interface *osc_)
++        : Fl_Osc_Group(X, Y, W, H)
++    {
++        osc  = osc_;     // the widgets below take the interface and the base path "/" from this panel
++        base = "/";
++        box(FL_FLAT_BOX);
++        color(fl_rgb_color(26, 34, 44));
++
++        Fl_Box *title = new Fl_Box(X + 16, Y + 12, 300, 26, "ARPEGGIATOR");
++        title->box(FL_NO_BOX);
++        title->labelfont(FL_HELVETICA_BOLD);
++        title->labelsize(16);
++        title->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT);
++
++        Fl_Osc_Check *on = new Fl_Osc_Check(X + 16, Y + 48, 240, 30, "Arpeggiator on");
++        on->labelsize(14);
++        on->tooltip("Hold a chord: its notes are played one after the other");
++        on->init("Parp_enabled");
++
++        static const Fl_Menu_Item intervals[] = {
++            {"1/1"}, {"1/2"}, {"1/4"}, {"1/4 triplet"}, {"1/8"}, {"1/8 triplet"},
++            {"1/16"}, {"1/16 triplet"}, {"1/32"}, {"1/64"}, {0}};
++        // the list runs from -3 to 3, the first entry is -3
++        static const Fl_Menu_Item steps[] = {
++            {"Skip 3 down"}, {"Skip 2 down"}, {"Down"}, {"Ping-pong"}, {"Up"}, {"Skip 2 up"}, {"Skip 3 up"}, {0}};
++        static const Fl_Menu_Item octaves[] = {{"1"}, {"2"}, {"3"}, {"4"}, {0}};
++        static const Fl_Menu_Item channels[] = {
++            {"1"}, {"2"}, {"3"}, {"4"}, {"5"}, {"6"}, {"7"}, {"8"},
++            {"9"}, {"10"}, {"11"}, {"12"}, {"13"}, {"14"}, {"15"}, {"16"}, {0}};
++
++        const int cy = Y + 112;
++        make_choice(X + 16,  cy, 140, "Step length", intervals, "Parp_interval", 0);
++        make_choice(X + 176, cy, 150, "Direction",   steps,     "Parp_step",     -3);
++        make_choice(X + 346, cy, 90,  "Octaves",     octaves,   "Parp_octaves",  1);
++        make_choice(X + 456, cy, 90,  "MIDI channel", channels, "Parp_channel",  0);
++
++        Fl_Osc_Counter *tempo = new Fl_Osc_Counter(X + 566, cy, 150, 28, "Tempo (BPM)");
++        tempo->align(FL_ALIGN_TOP_LEFT);
++        tempo->labelsize(12);
++        tempo->textsize(14);
++        tempo->bounds(20, 300);
++        tempo->step(1);
++        tempo->lstep(10);
++        tempo->value(120);
++        tempo->tooltip("Used by the stand-alone program. A plugin follows the tempo of the host.");
++        tempo->init("Parp_bpm", 'i', 0);
++
++        Fl_Box *hint = new Fl_Box(X + 16, Y + 168, W - 32, 56,
++                                  "The arpeggiator listens to one MIDI channel (the first part listens to channel 1). "
++                                  "In a plugin the tempo comes from the host; the Tempo value is for the stand-alone program.");
++        hint->box(FL_NO_BOX);
++        hint->labelsize(12);
++        hint->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT | FL_ALIGN_TOP | FL_ALIGN_WRAP);
++
++        end();
++    }
++
++private:
++    // a drop-down list: the entry number plus `base` is the value that goes to the synth
++    static Fl_Osc_Choice *make_choice(int x, int y, int w, const char *label, const Fl_Menu_Item *items,
++                                      const char *path, int base)
++    {
++        Fl_Osc_Choice *c = new Fl_Osc_Choice(x, y, w, 28, label);
++        c->align(FL_ALIGN_TOP_LEFT);
++        c->labelsize(12);
++        c->textsize(13);
++        c->menu(items);
++        c->init(path, base);
++        return c;
++    }
++};
