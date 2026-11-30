@@ -1,0 +1,458 @@
+diff -ruN a/src/UI/ADnoteUI.fl b/src/UI/ADnoteUI.fl
+--- a/src/UI/ADnoteUI.fl	2026-11-29 16:39:48.892492991 +0000
++++ b/src/UI/ADnoteUI.fl	2026-11-29 16:39:48.982711948 +0000
+@@ -40,6 +40,9 @@
+ decl {\#include "Fl_Osc_Dial.H"} {public local
+ } 
+ 
++decl {\#include "ModernKnob.h"} {public local
++} 
++
+ decl {\#include "Fl_Osc_Check.H"} {public local
+ } 
+ 
+@@ -143,7 +146,7 @@
+         Fl_Dial voicepanning {
+           tooltip {Panning (leftmost is Random)} xywh {257 5 20 20} box ROUND_UP_BOX labelsize 10 align 4 maximum 127 step 1
+           code0 {o->init("PPanning");o->reset_value=64;}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Group voiceoscil {open
+           xywh {102 5 30 20} box THIN_DOWN_BOX color 32 selection_color 71 labelcolor 179
+@@ -573,13 +576,13 @@
+               label Bend
+               tooltip {How the frequency varies according to the pitch wheel} xywh {60 270 15 15} box ROUND_UP_BOX labelsize 10 align 8 minimum -64 maximum 63 step 1
+               code0 {o->init("PBendAdjust");o->reset_value=24;o->set_transform([](float x){return x/24.0f;});o->set_rounding(2);}
+-              class Fl_Osc_Dial
++              class ModernKnob
+             }
+             Fl_Dial offsethzdial {
+               label Offset
+               tooltip {Offset of frequency in Hz} xywh {110 270 15 15} box ROUND_UP_BOX labelsize 10 align 8 minimum -64 maximum 63 step 1
+               code0 {o->init("POffsetHz"); o->set_rounding(2); o->set_transform([](float x){x/=64; return 15*(x*sqrtf(fabsf(x)));});}
+-              class Fl_Osc_Dial
++              class ModernKnob
+             }
+             Fl_Slider {} {
+               callback {detunevalueoutput->update();}
+@@ -605,7 +608,7 @@
+               label {Eq.T.}
+               tooltip {How the frequency varies according to the keyboard (leftmost for fixed frequency)} xywh {405 270 15 15} box ROUND_UP_BOX labelsize 10 align 8 maximum 127 step 1
+               code0 {o->init("PfixedfreqET");}
+-              class Fl_Osc_Dial
++              class ModernKnob
+             }
+             Fl_Choice {} {
+               label {Detune Type}
+@@ -747,7 +750,7 @@
+             label Pan
+             tooltip {Panning (leftmost is Random)} xywh {212 65 30 30} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+             code0 {o->init("PPanning");o->reset_value=64;}
+-            class Fl_Osc_Dial
++            class ModernKnob
+           }
+           Fl_Check_Button {} {
+             label On
+@@ -1066,7 +1069,7 @@
+           label Pan
+           tooltip {Panning (leftmost is Random)} xywh {210 25 30 30} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+           code0 {o->init("PPanning");o->reset_value=64;}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+ 	  Fl_Dial {} {
+ 	    label De-pop selected
+diff -ruN a/src/UI/CMakeLists.txt b/src/UI/CMakeLists.txt
+--- a/src/UI/CMakeLists.txt	2026-11-29 16:39:48.891934965 +0000
++++ b/src/UI/CMakeLists.txt	2026-11-29 16:39:55.277631589 +0000
+@@ -62,6 +62,7 @@
+         Fl_Osc_Pane.cpp
+         Fl_Osc_Widget.cpp
+         Fl_Osc_Dial.cpp
++        ModernKnob.cpp
+         Fl_Osc_DialF.cpp
+         Fl_Osc_Slider.cpp
+         Fl_Osc_TSlider.cpp
+diff -ruN a/src/UI/FilterUI.fl b/src/UI/FilterUI.fl
+--- a/src/UI/FilterUI.fl	2026-11-29 16:39:48.891538279 +0000
++++ b/src/UI/FilterUI.fl	2026-11-29 16:39:48.984582808 +0000
+@@ -11,6 +11,9 @@
+ decl {\#include "Fl_Osc_Dial.H"} {public local
+ } 
+ 
++decl {\#include "ModernKnob.h"} {public local
++} 
++
+ decl {\#include "Fl_Osc_Choice.H"} {public local
+ } 
+ 
+@@ -189,41 +192,41 @@
+           label {C.Freq}
+           tooltip {Center Frequency of the Filter or the base position in the vowel's sequence} xywh {75 25 30 30} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+           code0 {o->init("Pfreq");}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Dial qdial {
+           label Q
+           callback {formantfiltergraph->redraw();}
+           tooltip {Filter resonance or bandwidth} xywh {110 25 30 30} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+           code0 {o->init("Pq");}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Dial freqtrdial {
+           label {freq.tr.}
+           tooltip {Filter frequency tracking (left is negative, middle is 0, and right is positive)} xywh {215 25 30 30} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+           code0 {o->init("Pfreqtrack");}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Dial vsnsadial {
+           label {V.SnsA.}
+           tooltip {Velocity sensing amount of the Filter} xywh {145 25 30 30} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+           code0 {if(!alt_root.empty()) o->alt_init(alt_root, "VelocityScale"); }
+           code1 {else {o->deactivate(); o->value(127);o->mark_dead();}}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Dial vsnsdial {
+           label {V.Sns.}
+           tooltip {Velocity Sensing Function of the Filter} xywh {180 25 30 30} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+           code0 {if(!alt_root.empty()) o->alt_init(alt_root, "VelocityScaleFunction"); }
+           code1 {else {o->deactivate(); o->value(127);o->mark_dead();}}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Dial gaindial {
+           label gain
+           callback {formantfiltergraph->redraw();}
+           tooltip {Filter output gain/damp} xywh {250 35 20 20} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+           code0 {o->init("Pgain");}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Choice stcounter {
+           label St
+diff -ruN a/src/UI/MasterUI.fl b/src/UI/MasterUI.fl
+--- a/src/UI/MasterUI.fl	2026-11-29 16:39:48.892651625 +0000
++++ b/src/UI/MasterUI.fl	2026-11-29 16:39:48.981223417 +0000
+@@ -61,6 +61,9 @@
+ decl {\#include "Fl_Osc_Dial.H"} {private local
+ } 
+ 
++decl {\#include "ModernKnob.h"} {public local
++} 
++
+ decl {\#include "Osc_DataModel.h"} {private local
+ } 
+ 
+@@ -154,7 +157,7 @@
+         Fl_Dial partpanning {
+           xywh {20 180 30 30} maximum 127 step 1
+           code0 {o->init("Ppanning");o->reset_value=64;}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Button {} {
+           label edit
+@@ -501,7 +504,7 @@
+           label {Master Volume}
+           tooltip {Master Volume} xywh {15 32 55 55} box ROUND_UP_BOX labelsize 9 align 130 maximum 127 step 1
+           code2 {o->init("volume"); o->selection_color(FL_RED); o->reset_value=80;}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Counter masterkeyshiftcounter {
+           label {Master KeyShift}
+@@ -849,7 +852,7 @@
+             label {Fine Detune}
+             tooltip {global fine detune} xywh {90 68 45 45} box ROUND_UP_BOX labelsize 9 align 130 maximum 127 step 1 value 64
+             code0 {o->init("microtonal/Pglobalfinedetune");o->reset_value=64;}
+-            class Fl_Osc_Dial
++            class ModernKnob
+           }
+         }
+         Fl_Button {} {
+@@ -1094,7 +1097,7 @@
+         Fl_Dial partvolume {
+           xywh {135 95 45 40} labelsize 9 maximum 127 step 1
+           code0 {o->init("Pvolume"); o->reset_value=96;}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Box {} {
+           label Volume
+@@ -1414,7 +1417,7 @@
+         label {Master Volume}
+         tooltip {Master Volume} xywh {10 35 40 40} box ROUND_UP_BOX labelfont 1 labelsize 11 align 130 maximum 127 step 1
+         code0 {o->init("Pvolume");o->reset_value=80;}
+-        class Fl_Osc_Dial
++        class ModernKnob
+       }
+       Fl_Counter simplemasterkeyshiftcounter {
+         label {Master KeyShift}
+@@ -1440,7 +1443,7 @@
+         label {Fine Detune}
+         tooltip {global fine detune} xywh {80 50 30 30} box ROUND_UP_BOX labelsize 11 align 130 maximum 127 step 1 value 64
+         code0 {o->init("microtonal/Pglobalfinedetune");o->reset_value=64;}
+-        class Fl_Osc_Dial
++        class ModernKnob
+       }
+       Fl_Counter simplenpartcounter {
+         label Part
+diff -ruN a/src/UI/ModernKnob.cpp b/src/UI/ModernKnob.cpp
+--- a/src/UI/ModernKnob.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/src/UI/ModernKnob.cpp	2026-11-29 16:39:55.276399465 +0000
+@@ -0,0 +1,70 @@
++// ModernKnob.cpp - see ModernKnob.h
++#include <cmath>
++#include <FL/Fl.H>
++#include <FL/fl_draw.H>
++#include "ModernKnob.h"
++
++ModernKnob::ModernKnob(int x, int y, int w, int h, const char *label)
++    : Fl_Osc_Dial(x, y, w, h, label)
++{
++    // Everything else (callbacks, OSC, drag/wheel/reset behaviour) is inherited.
++}
++
++void ModernKnob::draw()
++{
++    // Same geometry as WidgetPDial::draw(): anchored at x(),y() so the layout is unchanged.
++    const int cx  = x(), cy = y();
++    const int rad = (w() > h() ? h() : w()) & ~1;
++    if (rad < 6)
++        return;
++
++    const double range = maximum() - minimum();
++    double f = (range != 0.0) ? (value() - minimum()) / range : 0.0;
++    if (f < 0.0) f = 0.0;
++    if (f > 1.0) f = 1.0;
++
++    // FLTK angles: degrees, 0 = 3 o'clock, counter-clockwise.
++    // Start bottom-left (225), sweep 270 degrees clockwise to bottom-right (-45).
++    const double startA = 225.0, sweep = 270.0;
++    const double ang    = startA - sweep * f;
++
++    // arc thickness scales with knob size (15px knobs get 2px, 55px knobs get 5px)
++    int lw = rad / 10;
++    if (lw < 2) lw = 2;
++    const int arcInset = lw / 2 + 1;
++
++    // 1. socket (darker ring behind the body)
++    pdialcolor(10, 12, 16);
++    fl_pie(cx - 2, cy - 2, rad + 4, rad + 4, 0, 360);
++
++    // 2. body
++    pdialcolor(34, 38, 46);
++    fl_pie(cx, cy, rad, rad, 0, 360);
++
++    // 3. inner cap (only when there is room for it)
++    if (rad > 16) {
++        pdialcolor(24, 27, 33);
++        fl_pie(cx + lw + 3, cy + lw + 3, rad - 2 * (lw + 3), rad - 2 * (lw + 3), 0, 360);
++    }
++
++    // 4. arc track (unfilled part) + neon value arc
++    const int ax = cx + arcInset, ay = cy + arcInset, ad = rad - 2 * arcInset;
++    fl_line_style(0, lw, 0);
++    pdialcolor(52, 58, 68);
++    fl_arc(ax, ay, ad, ad, startA - sweep, startA);
++    if (f > 0.0) {
++        pdialcolor(57, 255, 110);
++        fl_arc(ax, ay, ad, ad, ang, startA);
++    }
++
++    // 5. white pointer from the centre area out to the arc
++    const double rr  = rad / 2.0;
++    const double rad_ = ang * 3.14159265358979323846 / 180.0;
++    const double dx = std::cos(rad_), dy = -std::sin(rad_);
++    const double r0 = rr * 0.25, r1 = rr * (rad > 16 ? 0.62 : 0.70);
++    fl_line_style(0, rad > 24 ? 2 : 1, 0);
++    pdialcolor(255, 255, 255);
++    fl_line((int)(cx + rr + dx * r0 + 0.5), (int)(cy + rr + dy * r0 + 0.5),
++            (int)(cx + rr + dx * r1 + 0.5), (int)(cy + rr + dy * r1 + 0.5));
++    fl_line_style(0);
++}
+diff -ruN a/src/UI/ModernKnob.h b/src/UI/ModernKnob.h
+--- a/src/UI/ModernKnob.h	1970-01-01 00:00:00.000000000 +0000
++++ b/src/UI/ModernKnob.h	2026-11-29 16:39:55.276371114 +0000
+@@ -0,0 +1,37 @@
++// ModernKnob.h - flat, modern rotary knob for ZynAddSubFX (FLTK 1.3 / NTK)
++//
++// Look:   dark body, darker "socket", neon green value arc (starts bottom-left and sweeps
++//         clockwise to bottom-right), white pointer.
++// Input:  drag up = increase, drag down = decrease (Shift / Ctrl = fine control),
++//         mouse wheel, double-click = reset to the default value.
++//         (identical to the stock dial, because the behaviour is inherited.)
++//
++// IMPORTANT - why this derives from Fl_Osc_Dial instead of Fl_Widget:
++//   In ZynAddSubFX the engine connection (init("Pvolume"), oscWrite() -> transmitMsg,
++//   MIDI-learn, reset_value, tooltip, rebase, integer/rounding behaviour) lives in
++//   Fl_Osc_Dial.  A plain Fl_Widget knob would draw fine but never talk to the audio
++//   engine.  ModernKnob therefore keeps ALL of that and only replaces draw().
++//
++// Use in a .fl file:   class ModernKnob      (instead of  class Fl_Osc_Dial)
++// Use in C++:          ModernKnob *k = new ModernKnob(x, y, 48, 48, "CUTOFF");
++//                      k->init("Pfreq");   // same as Fl_Osc_Dial
++#ifndef MODERN_KNOB_H
++#define MODERN_KNOB_H
++
++#include "Fl_Osc_Dial.H"
++
++class ModernKnob : public Fl_Osc_Dial
++{
++public:
++    ModernKnob(int x, int y, int w, int h, const char *label = 0);
++
++    // convenience names from the original standalone ModernKnob
++    void   range(double minimum_, double maximum_) { bounds(minimum_, maximum_); }
++    void   default_value(double v) { reset_value = (float)v; }
++    double default_value() const   { return reset_value; }
++
++protected:
++    void draw();
++};
++
++#endif
+diff -ruN a/src/UI/PADnoteUI.fl b/src/UI/PADnoteUI.fl
+--- a/src/UI/PADnoteUI.fl	2026-11-29 16:39:48.892374119 +0000
++++ b/src/UI/PADnoteUI.fl	2026-11-29 16:39:48.984108691 +0000
+@@ -38,6 +38,9 @@
+ decl {\#include "Fl_Osc_TSlider.H"} {public local
+ } 
+ 
++decl {\#include "ModernKnob.h"} {public local
++} 
++
+ decl {\#include "Fl_Osc_VSlider.H"} {public local
+ } 
+ 
+@@ -713,13 +716,13 @@
+               label Bend
+               tooltip {How the frequency varies according to the pitch wheel} xywh {60 278 15 15} box ROUND_UP_BOX labelsize 10 align 8 minimum -64 maximum 63 step 1
+               code0 {o->init("PBendAdjust");o->reset_value=24;o->set_transform([](float x){return x/24.0f;});o->set_rounding(2);}
+-              class Fl_Osc_Dial
++              class ModernKnob
+             }
+             Fl_Dial offsethzdial {
+               label Offset
+               tooltip {Offset of frequency in Hz} xywh {110 278 15 15} box ROUND_UP_BOX labelsize 10 align 8 minimum -64 maximum 63 step 1
+               code0 {o->init("POffsetHz"); o->set_rounding(2); o->set_transform([](float x){x/=64; return 15*(x*sqrtf(fabsf(x)));});}
+-              class Fl_Osc_Dial
++              class ModernKnob
+             }
+             Fl_Check_Button hz440 {
+               label 440Hz
+@@ -733,7 +736,7 @@
+               label {Eq.T.}
+               tooltip {How the frequency varies according to the keyboard (leftmost for fixed frequency)} xywh {420 295 15 15} box ROUND_UP_BOX labelsize 10 align 8 maximum 127 step 1
+               code0 {o->init("PfixedfreqET");}
+-              class Fl_Osc_Dial
++              class ModernKnob
+             }
+           }
+           Fl_Group {} {
+@@ -756,7 +759,7 @@
+               label Pan
+               tooltip {Panning (leftmost is Random)} xywh {210 45 30 30} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+               code0 {o->init("PPanning");o->reset_value=64;}
+-              class Fl_Osc_Dial
++              class ModernKnob
+             }
+             Fl_Dial {} {
+               label De-pop selected
+diff -ruN a/src/UI/PartUI.fl b/src/UI/PartUI.fl
+--- a/src/UI/PartUI.fl	2026-11-29 16:39:48.891798956 +0000
++++ b/src/UI/PartUI.fl	2026-11-29 16:39:48.981796511 +0000
+@@ -23,6 +23,9 @@
+ decl {\#include "Fl_Osc_Dial.H"} {public local
+ } 
+ 
++decl {\#include "ModernKnob.h"} {public local
++} 
++
+ decl {\#include "Fl_Osc_Input.H"} {public local
+ } 
+ 
+@@ -280,7 +283,7 @@
+           label Pan
+           xywh {50 40 25 25} box ROUND_UP_BOX labelsize 11 maximum 127 step 1
+           code0 {o->init("Ppanning"); o->reset_value=64;}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Counter {} {
+           label KeyShift
+@@ -345,19 +348,19 @@
+           label Volume
+           tooltip {Part Volume} xywh {10 35 30 30} box ROUND_UP_BOX labelsize 11 maximum 127 step 1
+           code0 {o->init("Pvolume"); o->reset_value=96;}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Dial {} {
+           label {Vel.Ofs.}
+           tooltip {Velocity Offset} xywh {135 40 25 25} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+           code0 {o->init("Pveloffs"); o->reset_value=64;}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Dial {} {
+           label {Vel.Sns.}
+           tooltip {Velocity Sensing Function} xywh {95 40 25 25} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+           code0 {o->init("Pvelsns"); o->reset_value=64;}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Button {} {
+           label Controllers
+diff -ruN a/src/UI/SUBnoteUI.fl b/src/UI/SUBnoteUI.fl
+--- a/src/UI/SUBnoteUI.fl	2026-11-29 16:39:48.892561859 +0000
++++ b/src/UI/SUBnoteUI.fl	2026-11-29 16:39:48.983610197 +0000
+@@ -29,6 +29,9 @@
+ decl {\#include "Fl_Osc_Dial.H"} {public local
+ } 
+ 
++decl {\#include "ModernKnob.h"} {public local
++} 
++
+ decl {\#include "EnvelopeUI.h"} {public local
+ } 
+ 
+@@ -177,7 +180,7 @@
+           label Pan
+           tooltip {Panning (leftmost is Random)} xywh {185 20 30 30} box ROUND_UP_BOX labelsize 10 maximum 127 step 1
+           code0 {o->init("PPanning");o->reset_value=64;}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Group ampenv {
+           label {SUBsynth - Amplitude Envelope} open
+@@ -291,13 +294,13 @@
+           label Bend
+           tooltip {How the frequency varies according to the pitch wheel} xywh {448 53 15 15} box ROUND_UP_BOX labelsize 10 align 8 minimum -64 maximum 63 step 1
+           code0 {o->init("PBendAdjust"); o->reset_value=24;o->set_transform([](float x){return x/24.0f;});o->set_rounding(2);}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Dial offsethzdial {
+           label Offset
+           tooltip {Offset of frequency in Hz} xywh {500 53 15 15} box ROUND_UP_BOX labelsize 10 align 8 minimum -64 maximum 63 step 1
+           code0 {o->init("POffsetHz"); o->set_rounding(2); o->set_transform([](float x){x/=64; return 15*(x*sqrtf(fabsf(x)));});}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Check_Button hz440 {
+           label 440Hz
+@@ -311,7 +314,7 @@
+           label {Eq.T.}
+           tooltip {How the frequency varies according to the keyboard (leftmost for fixed frequency)} xywh {610 53 15 15} box ROUND_UP_BOX labelsize 10 align 8 maximum 127 step 1
+           code0 {o->init("PfixedfreqET");}
+-          class Fl_Osc_Dial
++          class ModernKnob
+         }
+         Fl_Choice detunetype {
+           label {Detune Type}
