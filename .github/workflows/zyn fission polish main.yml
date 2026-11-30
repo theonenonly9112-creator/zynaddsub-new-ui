@@ -1,5 +1,10 @@
-name: Build Windows 32-bit (stage 32, no network port)
-# stage 32 — plugin and editor open no OSC / UDP port (no Windows Firewall prompt)
+name: Build Windows 32-bit (stage 35, ZynArp arpeggiator)
+# stage 35 — adds the ZynArp arpeggiator to the engine (ZynArp.h must be in the repository, next to the .tar.bz2): every MIDI input
+# goes through Master::noteOn/noteOff, the clock ticks in Master::AudioOut, the VST takes the tempo of the host (default 120).
+# No new .cpp file: ZynArp.h is header-only and is compiled inside Master.cpp. Everything else is stage 34.
+# stage 34 — adds ModernKnob (dark neon-green knobs) to the Amplitude, Filter and Frequency dials; everything else is stage 33.
+# stage 33 — exe: no OSC port (editor in-process). VST: editor is a separate process, so the plugin keeps its OSC server,
+# bound to 127.0.0.1 only (IPv4 and IPv6) so Windows Firewall is not asked
 
 on:
   workflow_dispatch:
@@ -84,6 +89,9 @@ jobs:
           else:
               s = re.sub(r'\bbind\s*\(', 'zyn_bind_loopback(', s)
               helper = r'''
+          #ifdef _WIN32
+          #include <ws2tcpip.h>
+          #endif
           /* ZYNNM XT: a socket that would listen on "any address" listens on this computer only (127.0.0.1),
              so the firewall does not ask whether the program may act as a server on the network */
           static int zyn_bind_loopback(int fd, const struct sockaddr *addr, int len)
@@ -94,6 +102,15 @@ jobs:
                   if(a4.sin_addr.s_addr == htonl(INADDR_ANY)) {
                       a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
                       return bind(fd, (struct sockaddr *)&a4, len);
+                  }
+              }
+              if(addr && addr->sa_family == AF_INET6 && len >= (int)sizeof(struct sockaddr_in6)) {
+                  struct sockaddr_in6 a6;
+                  static const unsigned char zero16[16] = {0};
+                  memcpy(&a6, addr, sizeof(a6));
+                  if(memcmp(&a6.sin6_addr, zero16, 16) == 0) {
+                      a6.sin6_addr = in6addr_loopback;
+                      return bind(fd, (struct sockaddr *)&a6, len);
                   }
               }
               return bind(fd, addr, len);
@@ -385,7 +402,7 @@ jobs:
                   snprintf(exe, sizeof(exe), "%szynaddsubfx-ext-gui.exe", dir);
 
                   char cmd[2 * MAX_PATH + 160];
-                  snprintf(cmd, sizeof(cmd), "\"%s\" --embed %llu --title \"ZynAddSubFX\" osc.udp://localhost:%d/",
+                  snprintf(cmd, sizeof(cmd), "\"%s\" --embed %llu --title \"ZynAddSubFX\" osc.udp://127.0.0.1:%d/",
                            exe, (unsigned long long)(size_t)fHwnd, oscPort);
 
                   STARTUPINFOA si;
@@ -6502,7 +6519,7 @@ jobs:
           print('stage 30 patches applied')
           PYEOF
 
-      - name: Stage 31 (plugin and editor open no network port)
+      - name: Stage 33 (VST editor talks to the plugin over loopback UDP again)
         run: |
           cd zynaddsubfx-3.0.3
           python3 - <<'PYEOF'
@@ -6518,56 +6535,548 @@ jobs:
               assert c == n, (path, old[:80], c)
               wr(path, s.replace(old, new))
 
-          # The standalone exe already sets this flag. The plugin never did, so the
-          # plugin still called lo_server_new and Windows Firewall asked on every load.
-          # Default is now on: nothing opens a UDP port unless it opts back in.
+          # Stage 33: the VST editor is a separate process and reaches the plugin only through
+          # the plugin's OSC server, so the plugin keeps it (loopback only, no firewall question).
+          # The standalone exe (editor in the same process) still opens no network port: main.cpp sets the flag.
           MC = 'src/Misc/MiddleWare.cpp'
-          sub1(MC,
-               'int zyn_no_osc_server = 0;   // ZYNNM XT: 1 = this program opens no network port (standalone exe)\n',
-               'int zyn_no_osc_server = 1;   // ZYNNM XT: 1 = this program opens no network port\n')
           sub1(MC,
                '    if(zyn_no_osc_server)\n        server = NULL;   // the editor of the standalone exe lives in this process: no network port is needed\n',
                '    if(zyn_no_osc_server) {\n'
                '        server = NULL;   // no UDP socket, so Windows Firewall is not asked\n'
                '        fprintf(stderr, "lo server not started (no network port)\\n");\n'
                '    }\n')
-          # never created, so never freed (freeing a server that was not opened crashes on exit)
-          sub1(MC,
-               '    if(server)\n        lo_server_free(server);\n',
-               '    server = NULL;   // ZYNNM XT: no OSC server was opened, so there is no socket to close\n')
-
-          # plugin: set the flag again right before MiddleWare is built
-          PC = 'src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp'
-          sub1(PC, '#include <lo/lo.h>\n#include <atomic>\n#include <string.h>\n',
-               '#include <lo/lo.h>\n#include <atomic>\n#include <string.h>\n'
-               'extern int zyn_no_osc_server;   // MiddleWare.cpp: 1 = do not open a UDP port\n')
-          sub1(PC,
-               'middleware = new zyn::MiddleWare(std::move(synth), &config);\n        middleware->setHostNotify(&ZynAddSubFX::hostNotifyThunk, this);',
-               'zyn_no_osc_server = 1;   // no UDP socket: Windows Firewall is not asked\n'
-               '\tmiddleware = new zyn::MiddleWare(std::move(synth), &config);\n'
-               '        middleware->setHostNotify(&ZynAddSubFX::hostNotifyThunk, this);')
-
-          # editor program: it also listened on a UDP port (second firewall prompt when the window opens)
-          sub1('src/UI/guimain.cpp',
-               '    //Startup Liblo Link\n'
-               '    if(uri) {\n'
-               '        server = zyn_lo_server_loopback(NULL, liblo_error_cb);\n'
-               '        lo_server_add_method(server, NULL, NULL, handler_function, 0);\n'
-               '        sendtourl = uri;\n'
-               '    }\n'
-               '    fprintf(stderr, "ext client running on %d\\n", lo_server_get_port(server));\n',
-               '    // ZYNNM XT: the editor does not open a UDP port either\n'
-               '    server = NULL;\n'
-               '    if(uri)\n'
-               '        sendtourl = uri;\n'
-               '    fprintf(stderr, "ext client: no network port\\n");\n')
-
           sub1('DPF/distrho/src/DistrhoPluginVST.cpp',
                'ZYNNM XT build stage 24b: automation routing, 64 slots',
-               'ZYNNM XT build stage 31: no network port')
-          print('stage 31 patches applied')
+               'ZYNNM XT build stage 33: VST editor over loopback UDP')
+          print('stage 33 patches applied')
           PYEOF
 
+      - name: Stage 34 (ModernKnob - modern dark knobs for Amplitude, Filter and Frequency)
+        run: |
+          cd zynaddsubfx-3.0.3
+          cat > src/UI/ModernKnob.h <<'MKHEOF'
+          // ModernKnob.h - flat, modern rotary knob for ZynAddSubFX (FLTK 1.3 / NTK)
+          //
+          // Look:   dark body, darker "socket", neon green value arc (starts bottom-left and sweeps
+          //         clockwise to bottom-right), white pointer.
+          // Input:  drag up = increase, drag down = decrease (Shift / Ctrl = fine control),
+          //         mouse wheel, double-click = reset to the default value.
+          //         (identical to the stock dial, because the behaviour is inherited.)
+          //
+          // IMPORTANT - why this derives from Fl_Osc_Dial instead of Fl_Widget:
+          //   In ZynAddSubFX the engine connection (init("Pvolume"), oscWrite() -> transmitMsg,
+          //   MIDI-learn, reset_value, tooltip, rebase, integer/rounding behaviour) lives in
+          //   Fl_Osc_Dial.  A plain Fl_Widget knob would draw fine but never talk to the audio
+          //   engine.  ModernKnob therefore keeps ALL of that and only replaces draw().
+          //
+          // Use in a .fl file:   class ModernKnob      (instead of  class Fl_Osc_Dial)
+          // Use in C++:          ModernKnob *k = new ModernKnob(x, y, 48, 48, "CUTOFF");
+          //                      k->init("Pfreq");   // same as Fl_Osc_Dial
+          #ifndef MODERN_KNOB_H
+          #define MODERN_KNOB_H
+
+          #include "Fl_Osc_Dial.H"
+
+          class ModernKnob : public Fl_Osc_Dial
+          {
+          public:
+              ModernKnob(int x, int y, int w, int h, const char *label = 0);
+
+              // convenience names from the original standalone ModernKnob
+              void   range(double minimum_, double maximum_) { bounds(minimum_, maximum_); }
+              void   default_value(double v) { reset_value = (float)v; }
+              double default_value() const   { return reset_value; }
+
+          protected:
+              void draw();
+          };
+
+          #endif
+          MKHEOF
+          cat > src/UI/ModernKnob.cpp <<'MKCEOF'
+          // ModernKnob.cpp - see ModernKnob.h
+          #include <cmath>
+          #include <FL/Fl.H>
+          #include <FL/fl_draw.H>
+          #include "ModernKnob.h"
+
+          ModernKnob::ModernKnob(int x, int y, int w, int h, const char *label)
+              : Fl_Osc_Dial(x, y, w, h, label)
+          {
+              // Everything else (callbacks, OSC, drag/wheel/reset behaviour) is inherited.
+          }
+
+          void ModernKnob::draw()
+          {
+              // Same geometry as WidgetPDial::draw(): anchored at x(),y() so the layout is unchanged.
+              const int cx  = x(), cy = y();
+              const int rad = (w() > h() ? h() : w()) & ~1;
+              if (rad < 6)
+                  return;
+
+              const double range = maximum() - minimum();
+              double f = (range != 0.0) ? (value() - minimum()) / range : 0.0;
+              if (f < 0.0) f = 0.0;
+              if (f > 1.0) f = 1.0;
+
+              // FLTK angles: degrees, 0 = 3 o'clock, counter-clockwise.
+              // Start bottom-left (225), sweep 270 degrees clockwise to bottom-right (-45).
+              const double startA = 225.0, sweep = 270.0;
+              const double ang    = startA - sweep * f;
+
+              // arc thickness scales with knob size (15px knobs get 2px, 55px knobs get 5px)
+              int lw = rad / 10;
+              if (lw < 2) lw = 2;
+              const int arcInset = lw / 2 + 1;
+
+              // 1. socket (darker ring behind the body)
+              pdialcolor(10, 12, 16);
+              fl_pie(cx - 2, cy - 2, rad + 4, rad + 4, 0, 360);
+
+              // 2. body
+              pdialcolor(34, 38, 46);
+              fl_pie(cx, cy, rad, rad, 0, 360);
+
+              // 3. inner cap (only when there is room for it)
+              if (rad > 16) {
+                  pdialcolor(24, 27, 33);
+                  fl_pie(cx + lw + 3, cy + lw + 3, rad - 2 * (lw + 3), rad - 2 * (lw + 3), 0, 360);
+              }
+
+              // 4. arc track (unfilled part) + neon value arc
+              const int ax = cx + arcInset, ay = cy + arcInset, ad = rad - 2 * arcInset;
+              fl_line_style(0, lw, 0);
+              pdialcolor(52, 58, 68);
+              fl_arc(ax, ay, ad, ad, startA - sweep, startA);
+              if (f > 0.0) {
+                  pdialcolor(57, 255, 110);
+                  fl_arc(ax, ay, ad, ad, ang, startA);
+              }
+
+              // 5. white pointer from the centre area out to the arc
+              const double rr  = rad / 2.0;
+              const double rad_ = ang * 3.14159265358979323846 / 180.0;
+              const double dx = std::cos(rad_), dy = -std::sin(rad_);
+              const double r0 = rr * 0.25, r1 = rr * (rad > 16 ? 0.62 : 0.70);
+              fl_line_style(0, rad > 24 ? 2 : 1, 0);
+              pdialcolor(255, 255, 255);
+              fl_line((int)(cx + rr + dx * r0 + 0.5), (int)(cy + rr + dy * r0 + 0.5),
+                      (int)(cx + rr + dx * r1 + 0.5), (int)(cy + rr + dy * r1 + 0.5));
+              fl_line_style(0);
+          }
+          MKCEOF
+          python3 - <<'PYEOF'
+          import re
+          UI = 'src/UI/'
+
+          # widget parameter path -> how many dials with that path are expected in that file.
+          # Only these dials (Amplitude / Filter / Frequency) are switched; envelope, LFO, oscillator,
+          # effects, unison, punch, portamento, controller dials and all sliders are left alone.
+          WANT = {
+           'MasterUI.fl':   {'Ppanning':1, 'volume':1, 'Pvolume':2, 'microtonal/Pglobalfinedetune':2},
+           'PartUI.fl':     {'Ppanning':1, 'Pvolume':1, 'Pveloffs':1, 'Pvelsns':1},
+           'ADnoteUI.fl':   {'PPanning':3, 'PBendAdjust':1, 'POffsetHz':1, 'PfixedfreqET':1},
+           'SUBnoteUI.fl':  {'PPanning':1, 'PBendAdjust':1, 'POffsetHz':1, 'PfixedfreqET':1},
+           'PADnoteUI.fl':  {'PPanning':1, 'PBendAdjust':1, 'POffsetHz':1, 'PfixedfreqET':1},
+           'FilterUI.fl':   {'Pfreq':1, 'Pq':1, 'Pfreqtrack':1, 'VelocityScale':1, 'VelocityScaleFunction':1, 'Pgain':1},
+          }
+          total = 0
+          for f, want in WANT.items():
+              L = open(UI + f).read().split('\n')
+              got = {k: 0 for k in want}
+              i = 0
+              while i < len(L):
+                  m = re.match(r'^(\s*)Fl_Dial\b', L[i])
+                  if not m:
+                      i += 1; continue
+                  # block = this header up to the next widget/decl header (indent-independent)
+                  j = i + 1
+                  while j < len(L) and not re.match(r'^\s*(?:Fl_\w+|Function|decl|MenuItem|Submenu|comment|widget_class)\b[^\n]*\{', L[j]):
+                      j += 1
+                  cls = [k for k in range(i, j) if L[k].strip() == 'class Fl_Osc_Dial']
+                  if len(cls) == 1:
+                      body = '\n'.join(L[i:j])
+                      paths = set()
+                      for call in re.findall(r'\b(?:alt_init|init)\(([^;]*?)\)\s*;', body):
+                          paths.update(re.findall(r'"([^"]+)"', call))
+                      hit = [p for p in want if p in paths]
+                      if len(hit) == 1:
+                          L[cls[0]] = L[cls[0]].replace('Fl_Osc_Dial', 'ModernKnob')
+                          got[hit[0]] += 1
+                  i = j
+              assert got == want, (f, 'expected', want, 'got', got)
+              txt = '\n'.join(L)
+              m = re.search(r'decl \{\\#include "Fl_Osc_[A-Za-z]+\.H"\} \{(?:public|private) local\n\} \n\n', txt)
+              assert m, (f, 'no include anchor')
+              txt = txt[:m.end()] + 'decl {\\#include "ModernKnob.h"} {public local\n} \n\n' + txt[m.end():]
+              open(UI + f, 'w').write(txt)
+              total += sum(got.values())
+              print(f, got)
+          print('ModernKnob: switched', total, 'dials')
+
+          p = 'src/UI/CMakeLists.txt'
+          s = open(p).read()
+          a = '        Fl_Osc_Dial.cpp\n'
+          assert s.count(a) == 1, 'Fl_Osc_Dial.cpp anchor'
+          open(p, 'w').write(s.replace(a, a + '        ModernKnob.cpp\n'))
+          print('ModernKnob.cpp added to src/UI/CMakeLists.txt')
+          PYEOF
+      - name: "Stage 35 (ZynArp arpeggiator: MIDI hijack in Master, tick in AudioOut, host BPM, parameters as OSC ports)"
+        run: |
+          cd zynaddsubfx-3.0.3
+
+          # ---------------------------------------------------------------- 1. ZynArp.h comes from the repository (next to the .tar.bz2)
+          ARPH=$(find .. -maxdepth 3 -name ZynArp.h -not -path '*/zynaddsubfx-3.0.3/*' | head -n 1)
+          if [ -z "$ARPH" ]; then
+            echo "::error::ZynArp.h not found. Commit it to the repository (same folder as the zynaddsubfx .tar.bz2)."
+            exit 1
+          fi
+          echo "using $ARPH"
+          cp "$ARPH" src/Misc/ZynArp.h
+
+          # ---------------------------------------------------------------- 2. check the header with the real MinGW compiler before the long build
+          cat > /tmp/arpcheck.cpp <<'CHKEOF'
+          #include "ZynArp.h"
+          #include <cstdio>
+          static double g_now = 0.0;
+          static int    g_count = 0, g_bad = 0;
+          static void   sink(void *, const zyn::ZynArp::MidiEvent &e)
+          {
+              static const int want[3] = {60, 64, 67};
+              if(e.isNoteOn()) {
+                  const double expect = 0.25 * g_count;                 // 8th notes at 120 BPM
+                  const double got    = g_now + e.offset;
+                  if(want[g_count % 3] != e.note || got < expect - 0.01 || got > expect + 0.01)
+                      ++g_bad;
+                  ++g_count;
+              }
+          }
+          int main()
+          {
+              zyn::ZynArp a;
+              a.setSink(sink, 0);
+              a.setBpm(120.0);
+              a.setInterval(zyn::ZynArp::kInterval_8n);
+              a.setEnabled(true);
+              if(!a.playNote(60, 100) || !a.playNote(64, 100) || !a.playNote(67, 100))
+                  return 2;
+              const double dt = 32 / 44100.0;
+              for(int i = 0; i < (int)(1.0 / dt); ++i) {
+                  a.tick(dt);
+                  g_now += dt;
+              }
+              std::printf("ZynArp self test: %d steps, %d wrong\n", g_count, g_bad);
+              return (g_count >= 4 && g_bad == 0) ? 0 : 1;
+          }
+          CHKEOF
+          g++ -std=c++11 -Wall -O2 -I src/Misc /tmp/arpcheck.cpp -o /tmp/arpcheck.exe
+          /tmp/arpcheck.exe
+
+          # ---------------------------------------------------------------- 3. the arpeggiator in the engine
+          python3 - <<'PYEOF'
+          def rd(p):
+              return open(p).read()
+          def wr(p, s):
+              open(p, 'w').write(s)
+          def sub1(path, old, new, n=1):
+              s = rd(path)
+              c = s.count(old)
+              assert c == n, (path, old[:80], c)
+              wr(path, s.replace(old, new))
+
+          H = 'src/Misc/Master.h'
+          C = 'src/Misc/Master.cpp'
+
+          # ---- Master.h: the arpeggiator object, its parameters and the raw (arpeggiator-free) note functions
+          sub1(H, '#include "../globals.h"\n#include "Microtonal.h"\n',
+               '#include "../globals.h"\n#include "ZynArp.h"\n#include "Microtonal.h"\n')
+          sub1(H, '        void polyphonicAftertouch(char chan, char note, char velocity);\n',
+               r'''        void polyphonicAftertouch(char chan, char note, char velocity);
+
+                  // ---- ZYNNM XT arpeggiator ------------------------------------------------------------------------------
+                  // noteOn / noteOff / polyphonicAftertouch above are the ONE entry for every kind of MIDI input (the MIDI
+                  // drivers, the plugin host, the virtual keyboard, DSSI). When the arpeggiator is on and the event is on its
+                  // channel, the arpeggiator takes it. The *Raw functions play straight on the parts: they are what the
+                  // arpeggiator itself plays through (it must never call back into noteOn / noteOff).
+                  void noteOnRaw(char chan, char note, char velocity);
+                  void noteOffRaw(char chan, char note);
+                  void arpSync();                      // copies the Parp_* parameters into the arpeggiator
+                  void arpTick(double seconds);        // once per synth buffer (called from AudioOut)
+                  void setArpHostBpm(double bpm);      // plugin: tempo of the host, 0 or less = no host (Parp_bpm is used)
+                  static void arpSink(void *user, const ZynArp::MidiEvent &ev);
+
+                  ZynArp arp;
+                  bool   Parp_enabled;
+                  int    Parp_interval;                // 0..9, see ZynArp::Interval (6 = 1/16)
+                  int    Parp_step;                    // -3..3 (1 = up, -1 = down, 0 = ping-pong)
+                  int    Parp_octaves;                 // 1..4
+                  int    Parp_channel;                 // 0..15, the MIDI channel the arpeggiator listens to
+                  int    Parp_bpm;                     // 20..300, used when there is no host tempo
+                  double arpHostBpm;
+                  int    arpChannelApplied;
+          ''')
+
+          # ---- Master.cpp
+          sub1(C, '#include <atomic>\n#include <unistd.h>\n', '#include <atomic>\n#include <cstdlib>\n#include <unistd.h>\n')
+
+          # the arpeggiator parameters as OSC ports (/Parp_enabled ...), so the user interface, the host state and MIDI learn can reach them
+          sub1(C, '''    {"Panic:", rDoc("Stop all sound"), 0,
+                  [](const char *, RtData &d) {
+                      Master &M =  *(Master*)d.obj;
+                      M.ShutUp();
+                  }},
+          ''', '''    {"Panic:", rDoc("Stop all sound"), 0,
+                  [](const char *, RtData &d) {
+                      Master &M =  *(Master*)d.obj;
+                      M.ShutUp();
+                  }},
+              rToggle(Parp_enabled, rDefault(false), "Arpeggiator on/off"),
+              rParamI(Parp_interval, rMap(min, 0), rMap(max, 9), rDefault(6),
+                      "Arpeggiator step length: 0=1/1 1=1/2 2=1/4 3=1/4T 4=1/8 5=1/8T 6=1/16 7=1/16T 8=1/32 9=1/64"),
+              rParamI(Parp_step, rMap(min, -3), rMap(max, 3), rDefault(1),
+                      "Arpeggiator step: 1=up, -1=down, 0=ping-pong, 2 and 3 skip notes"),
+              rParamI(Parp_octaves, rMap(min, 1), rMap(max, 4), rDefault(1), "Arpeggiator octave repeats"),
+              rParamI(Parp_channel, rMap(min, 0), rMap(max, 15), rDefault(0), "MIDI channel the arpeggiator listens to"),
+              rParamI(Parp_bpm, rMap(min, 20), rMap(max, 300), rDefault(120), "Arpeggiator tempo when there is no host tempo"),
+          ''')
+
+          # constructor: sink, defaults, and the temporary test switches (environment variables) of the standalone exe
+          sub1(C, 'Master::Master(const SYNTH_T &synth_, Config* config)\n',
+               r'''static int arpEnvInt(const char *name, int def, int lo, int hi)
+          {
+              const char *e = getenv(name);
+              if(!e || !*e)
+                  return def;
+              int v = atoi(e);
+              return v < lo ? lo : (v > hi ? hi : v);
+          }
+
+          Master::Master(const SYNTH_T &synth_, Config* config)
+          ''')
+          sub1(C, '    bToU = NULL;\n    uToB = NULL;\n\n    //Setup MIDI Learn\n',
+               r'''    bToU = NULL;
+              uToB = NULL;
+
+              //ZYNNM XT arpeggiator: everything it plays goes straight to the parts (noteOnRaw / noteOffRaw)
+              arp.setSink(&Master::arpSink, this);
+              Parp_enabled      = false;
+              Parp_interval     = ZynArp::kInterval_16n;
+              Parp_step         = 1;
+              Parp_octaves      = 1;
+              Parp_channel      = 0;
+              Parp_bpm          = 120;
+              arpHostBpm        = 0.0;
+              arpChannelApplied = 0;
+              {   // test switches until the ARP tab exists: ZYN_ARP=1  ZYN_ARP_INTERVAL=0..9  ZYN_ARP_STEP=-3..3
+                  // ZYN_ARP_OCT=1..4  ZYN_ARP_BPM=20..300  ZYN_ARP_CH=0..15
+                  const char *e = getenv("ZYN_ARP");
+                  if(e && *e && *e != '0') {
+                      Parp_enabled  = true;
+                      Parp_interval = arpEnvInt("ZYN_ARP_INTERVAL", Parp_interval, 0, ZynArp::kNumIntervals - 1);
+                      Parp_step     = arpEnvInt("ZYN_ARP_STEP", Parp_step, -3, 3);
+                      Parp_octaves  = arpEnvInt("ZYN_ARP_OCT", Parp_octaves, 1, 4);
+                      Parp_bpm      = arpEnvInt("ZYN_ARP_BPM", Parp_bpm, 20, 300);
+                      Parp_channel  = arpEnvInt("ZYN_ARP_CH", Parp_channel, 0, 15);
+                  }
+              }
+
+              //Setup MIDI Learn
+          ''')
+
+          # MIDI in: the arpeggiator gets the events first, the old bodies become noteOnRaw / noteOffRaw
+          sub1(C, '''void Master::noteOn(char chan, char note, char velocity)
+          {
+              if(velocity) {
+                  for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart) {
+                      if(chan == part[npart]->Prcvchn) {
+                          fakepeakpart[npart] = velocity * 2;
+                          if(part[npart]->Penabled)
+                              part[npart]->NoteOn(note, velocity, keyshift);
+                      }
+                  }
+                  activeNotes[(int)note] = 1;
+              }
+              else
+                  this->noteOff(chan, note);
+              HDDRecorder.triggernow();
+          }
+
+          /*
+           * Note Off Messages
+           */
+          void Master::noteOff(char chan, char note)
+          {
+              for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart)
+                  if((chan == part[npart]->Prcvchn) && part[npart]->Penabled)
+                      part[npart]->NoteOff(note);
+              activeNotes[(int)note] = 0;
+          }
+          ''', r'''void Master::noteOn(char chan, char note, char velocity)
+          {
+              arpSync();
+              if(chan == Parp_channel && arp.playNote(note, velocity))   // velocity 0 is a note off for the arpeggiator too
+                  return;
+              noteOnRaw(chan, note, velocity);
+          }
+
+          void Master::noteOnRaw(char chan, char note, char velocity)
+          {
+              if(velocity) {
+                  for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart) {
+                      if(chan == part[npart]->Prcvchn) {
+                          fakepeakpart[npart] = velocity * 2;
+                          if(part[npart]->Penabled)
+                              part[npart]->NoteOn(note, velocity, keyshift);
+                      }
+                  }
+                  activeNotes[(int)note] = 1;
+              }
+              else
+                  this->noteOffRaw(chan, note);
+              HDDRecorder.triggernow();
+          }
+
+          /*
+           * Note Off Messages
+           */
+          void Master::noteOff(char chan, char note)
+          {
+              arpSync();
+              if(chan == Parp_channel && arp.playNote(note, 0))
+                  return;
+              noteOffRaw(chan, note);
+          }
+
+          void Master::noteOffRaw(char chan, char note)
+          {
+              for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart)
+                  if((chan == part[npart]->Prcvchn) && part[npart]->Penabled)
+                      part[npart]->NoteOff(note);
+              activeNotes[(int)note] = 0;
+          }
+
+          /*
+           * ZYNNM XT arpeggiator. Everything here runs on the audio thread: the MIDI input, the OSC messages that change the
+           * parameters and AudioOut all run there, so the arpeggiator needs no extra locking.
+           */
+          void Master::arpSink(void *user, const ZynArp::MidiEvent &ev)
+          {
+              Master *m = static_cast<Master *>(user);
+              if(ev.isNoteOn())
+                  m->noteOnRaw((char)ev.channel(), (char)ev.note, (char)ev.velocity);
+              else
+                  m->noteOffRaw((char)ev.channel(), (char)ev.note);
+          }
+
+          void Master::arpSync()
+          {
+              if(arpChannelApplied != Parp_channel) {
+                  arp.allNotesOff();                    // the sounding note ends on the old channel
+                  arp.setChannel(Parp_channel);
+                  arpChannelApplied = Parp_channel;
+              }
+              if(arp.enabled() != Parp_enabled) {
+                  arp.setEnabled(Parp_enabled);         // switching off ends the sounding note and forgets the held keys
+                  fprintf(stderr, "[ARP] %s (interval %d, step %d, octaves %d, channel %d)\n", Parp_enabled ? "on" : "off",
+                          Parp_interval, Parp_step, Parp_octaves, Parp_channel);
+              }
+              if((int)arp.interval() != Parp_interval)
+                  arp.setInterval((ZynArp::Interval)Parp_interval);
+              if(arp.step() != Parp_step)
+                  arp.setStep(Parp_step);
+              if(arp.octaveRepeats() != Parp_octaves)
+                  arp.setOctaveRepeats(Parp_octaves);
+              arp.setBpm(arpHostBpm > 1.0 ? arpHostBpm : (double)Parp_bpm);
+          }
+
+          void Master::arpTick(double seconds)
+          {
+              arpSync();
+              arp.tick(seconds);
+          }
+
+          void Master::setArpHostBpm(double bpm)
+          {
+              arpHostBpm = bpm;
+          }
+          ''')
+
+          # aftertouch of a held key goes to the arpeggiator (it was not played on the parts)
+          sub1(C, '''void Master::polyphonicAftertouch(char chan, char note, char velocity)
+          {
+              if(velocity) {''', '''void Master::polyphonicAftertouch(char chan, char note, char velocity)
+          {
+              if(chan == Parp_channel && arp.enabled()) {
+                  arp.setPressure(note, velocity);
+                  return;
+              }
+              if(velocity) {''')
+
+          # all notes off / all sound off on the arpeggiator's channel stops the pattern
+          sub1(C, '''    if(frozenState)
+                  return;
+              automate.handleMidi(chan, type, par);''', '''    if(frozenState)
+                  return;
+              if(chan == Parp_channel && (type == C_allnotesoff || type == C_allsoundsoff))
+                  arp.allNotesOff();
+              automate.handleMidi(chan, type, par);''')
+
+          # Panic / loading a patch also stops the pattern
+          sub1(C, 'void Master::ShutUp()\n{\n    for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart) {\n        part[npart]->cleanup();',
+               'void Master::ShutUp()\n{\n    arp.allNotesOff();\n    for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart) {\n        part[npart]->cleanup();')
+
+          # the clock: one tick per synth buffer, after the OSC messages (parameters, virtual keyboard) were handled
+          sub1(C, '    //work through events\n    if(!runOSC(outl, outr, false))\n        return false;\n',
+               '    //work through events\n    if(!runOSC(outl, outr, false))\n        return false;\n\n'
+               '    //ZYNNM XT: the arpeggiator plays the steps that fall into this buffer (before the parts compute it)\n'
+               '    arpTick((double)synth.buffersize / (double)synth.samplerate);\n')
+
+          # saved with the patch (.xmz and the plugin state)
+          sub1(C, '    xml.addpar("volume", Pvolume);\n',
+               '    xml.addpar("volume", Pvolume);\n'
+               '    xml.addparbool("arp_enabled", Parp_enabled ? 1 : 0);\n'
+               '    xml.addpar("arp_interval", Parp_interval);\n'
+               '    xml.addpar("arp_step", Parp_step);\n'
+               '    xml.addpar("arp_octaves", Parp_octaves);\n'
+               '    xml.addpar("arp_channel", Parp_channel);\n'
+               '    xml.addpar("arp_bpm", Parp_bpm);\n')
+          sub1(C, '    setPvolume(xml.getpar127("volume", Pvolume));\n',
+               '    setPvolume(xml.getpar127("volume", Pvolume));\n'
+               '    Parp_enabled  = xml.getparbool("arp_enabled", Parp_enabled ? 1 : 0) != 0;\n'
+               '    Parp_interval = xml.getpar("arp_interval", Parp_interval, 0, ZynArp::kNumIntervals - 1);\n'
+               '    Parp_step     = xml.getpar("arp_step", Parp_step, -3, 3);\n'
+               '    Parp_octaves  = xml.getpar("arp_octaves", Parp_octaves, 1, 4);\n'
+               '    Parp_channel  = xml.getpar("arp_channel", Parp_channel, 0, 15);\n'
+               '    Parp_bpm      = xml.getpar("arp_bpm", Parp_bpm, 20, 300);\n')
+
+          # ---- CMake: ZynArp.h is header-only (it is compiled inside Master.cpp, so there is no new .cpp), but it is listed explicitly
+          sub1('src/Misc/CMakeLists.txt', '\tMisc/Master.cpp\n', '\tMisc/Master.cpp\n\tMisc/ZynArp.h\n')
+
+          # ---- plugin: the tempo of the host drives the arpeggiator
+          sub1('src/Plugin/ZynAddSubFX/DistrhoPluginInfo.h',
+               '#define DISTRHO_PLUGIN_WANT_FULL_STATE  1\n',
+               '#define DISTRHO_PLUGIN_WANT_FULL_STATE  1\n#define DISTRHO_PLUGIN_WANT_TIMEPOS     1   // host tempo for the arpeggiator\n')
+          sub1('src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp',
+               '        uint32_t framesOffset = 0;\n\n        for (uint32_t i=0; i<midiEventCount; ++i)\n',
+               '''        {   // ZYNNM XT arpeggiator: tempo of the host; without a host tempo the arpeggiator uses its own BPM (default 120)
+                      const TimePosition& zpos = getTimePosition();
+                      master->setArpHostBpm((zpos.bbt.valid && zpos.bbt.beatsPerMinute > 1.0) ? zpos.bbt.beatsPerMinute : 0.0);
+                  }
+
+                  uint32_t framesOffset = 0;
+
+                  for (uint32_t i=0; i<midiEventCount; ++i)
+          ''')
+          # DPF's own time code divides by the time signature denominator: a host that sends 0 there must not crash the plugin
+          sub1('DPF/distrho/src/DistrhoPluginVST.cpp',
+               'const int    ppqPerBar = vstTimeInfo->timeSigNumerator * 4 / vstTimeInfo->timeSigDenominator;',
+               'int ppqPerBar = (vstTimeInfo->timeSigDenominator > 0) ? (vstTimeInfo->timeSigNumerator * 4 / vstTimeInfo->timeSigDenominator) : 4;\n'
+               '                if (ppqPerBar < 1) ppqPerBar = 4;')
+          print('stage 35 patches applied')
+          PYEOF
+          grep -n "arpTick\|arpSync" src/Misc/Master.cpp | head -20
+          grep -n "WANT_TIMEPOS" src/Plugin/ZynAddSubFX/DistrhoPluginInfo.h
+          grep -n "ZynArp" src/Misc/CMakeLists.txt src/Misc/Master.h | head
       - name: Configure
         run: |
           cd zynaddsubfx-3.0.3
@@ -6719,7 +7228,7 @@ jobs:
               fi
             done
           done
-          echo "ZYNNM XT build: stage 31 (no network port)" > out/BUILD-INFO.txt
+          echo "ZYNNM XT build: stage 33 (exe: no network port; VST: loopback UDP to the editor)" > out/BUILD-INFO.txt
           mv out/zynaddsubfx.exe "out/ZYNNM XT.exe"
           if [ -f out/vst/ZynAddSubFX.dll ]; then mv out/vst/ZynAddSubFX.dll "out/vst/ZYNNM XT.dll"; fi
           if [ -f out/vst/zynaddsubfx-ext-gui.exe ]; then mv out/vst/zynaddsubfx-ext-gui.exe out/vst/ZYNNM-XT-editor.exe; fi
