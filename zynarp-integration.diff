@@ -1,0 +1,308 @@
+--- a/src/Misc/Master.h
++++ b/src/Misc/Master.h
+@@ -15,6 +15,7 @@
+ #ifndef MASTER_H
+ #define MASTER_H
+ #include "../globals.h"
++#include "ZynArp.h"
+ #include "Microtonal.h"
+ #include <rtosc/automations.h>
+ #include <rtosc/ports.h>
+@@ -107,6 +108,28 @@
+         void noteOn(char chan, char note, char velocity);
+         void noteOff(char chan, char note);
+         void polyphonicAftertouch(char chan, char note, char velocity);
++
++        // ---- ZYNNM XT arpeggiator ------------------------------------------------------------------------------
++        // noteOn / noteOff / polyphonicAftertouch above are the ONE entry for every kind of MIDI input (the MIDI
++        // drivers, the plugin host, the virtual keyboard, DSSI). When the arpeggiator is on and the event is on its
++        // channel, the arpeggiator takes it. The *Raw functions play straight on the parts: they are what the
++        // arpeggiator itself plays through (it must never call back into noteOn / noteOff).
++        void noteOnRaw(char chan, char note, char velocity);
++        void noteOffRaw(char chan, char note);
++        void arpSync();                      // copies the Parp_* parameters into the arpeggiator
++        void arpTick(double seconds);        // once per synth buffer (called from AudioOut)
++        void setArpHostBpm(double bpm);      // plugin: tempo of the host, 0 or less = no host (Parp_bpm is used)
++        static void arpSink(void *user, const ZynArp::MidiEvent &ev);
++
++        ZynArp arp;
++        bool   Parp_enabled;
++        int    Parp_interval;                // 0..9, see ZynArp::Interval (6 = 1/16)
++        int    Parp_step;                    // -3..3 (1 = up, -1 = down, 0 = ping-pong)
++        int    Parp_octaves;                 // 1..4
++        int    Parp_channel;                 // 0..15, the MIDI channel the arpeggiator listens to
++        int    Parp_bpm;                     // 20..300, used when there is no host tempo
++        double arpHostBpm;
++        int    arpChannelApplied;
+         void setController(char chan, int type, int par);
+         //void NRPN...
+ 
+--- a/src/Misc/Master.cpp
++++ b/src/Misc/Master.cpp
+@@ -38,6 +38,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <atomic>
++#include <cstdlib>
+ #include <unistd.h>
+ 
+ using namespace std;
+@@ -478,6 +479,14 @@
+             Master &M =  *(Master*)d.obj;
+             M.ShutUp();
+         }},
++    rToggle(Parp_enabled, rDefault(false), "Arpeggiator on/off"),
++    rParamI(Parp_interval, rMap(min, 0), rMap(max, 9), rDefault(6),
++            "Arpeggiator step length: 0=1/1 1=1/2 2=1/4 3=1/4T 4=1/8 5=1/8T 6=1/16 7=1/16T 8=1/32 9=1/64"),
++    rParamI(Parp_step, rMap(min, -3), rMap(max, 3), rDefault(1),
++            "Arpeggiator step: 1=up, -1=down, 0=ping-pong, 2 and 3 skip notes"),
++    rParamI(Parp_octaves, rMap(min, 1), rMap(max, 4), rDefault(1), "Arpeggiator octave repeats"),
++    rParamI(Parp_channel, rMap(min, 0), rMap(max, 15), rDefault(0), "MIDI channel the arpeggiator listens to"),
++    rParamI(Parp_bpm, rMap(min, 20), rMap(max, 300), rDefault(120), "Arpeggiator tempo when there is no host tempo"),
+     {"freeze_state:", rProp(internal) rDoc("Disable OSC event handling\n"
+             "This sets up a read-only mode from which it's safe for another"
+             " thread to save parameters"), 0,
+@@ -703,6 +712,15 @@
+     }
+ }
+ 
++static int arpEnvInt(const char *name, int def, int lo, int hi)
++{
++    const char *e = getenv(name);
++    if(!e || !*e)
++        return def;
++    int v = atoi(e);
++    return v < lo ? lo : (v > hi ? hi : v);
++}
++
+ Master::Master(const SYNTH_T &synth_, Config* config)
+     :HDDRecorder(synth_), time(synth_), ctl(synth_, &time),
+     microtonal(config->cfg.GzipCompression), bank(config),
+@@ -713,6 +731,29 @@
+     bToU = NULL;
+     uToB = NULL;
+ 
++    //ZYNNM XT arpeggiator: everything it plays goes straight to the parts (noteOnRaw / noteOffRaw)
++    arp.setSink(&Master::arpSink, this);
++    Parp_enabled      = false;
++    Parp_interval     = ZynArp::kInterval_16n;
++    Parp_step         = 1;
++    Parp_octaves      = 1;
++    Parp_channel      = 0;
++    Parp_bpm          = 120;
++    arpHostBpm        = 0.0;
++    arpChannelApplied = 0;
++    {   // test switches until the ARP tab exists: ZYN_ARP=1  ZYN_ARP_INTERVAL=0..9  ZYN_ARP_STEP=-3..3
++        // ZYN_ARP_OCT=1..4  ZYN_ARP_BPM=20..300  ZYN_ARP_CH=0..15
++        const char *e = getenv("ZYN_ARP");
++        if(e && *e && *e != '0') {
++            Parp_enabled  = true;
++            Parp_interval = arpEnvInt("ZYN_ARP_INTERVAL", Parp_interval, 0, ZynArp::kNumIntervals - 1);
++            Parp_step     = arpEnvInt("ZYN_ARP_STEP", Parp_step, -3, 3);
++            Parp_octaves  = arpEnvInt("ZYN_ARP_OCT", Parp_octaves, 1, 4);
++            Parp_bpm      = arpEnvInt("ZYN_ARP_BPM", Parp_bpm, 20, 300);
++            Parp_channel  = arpEnvInt("ZYN_ARP_CH", Parp_channel, 0, 15);
++        }
++    }
++
+     //Setup MIDI Learn
+     automate.set_ports(master_ports);
+     automate.set_instance(this);
+@@ -879,6 +920,14 @@
+  */
+ void Master::noteOn(char chan, char note, char velocity)
+ {
++    arpSync();
++    if(chan == Parp_channel && arp.playNote(note, velocity))   // velocity 0 is a note off for the arpeggiator too
++        return;
++    noteOnRaw(chan, note, velocity);
++}
++
++void Master::noteOnRaw(char chan, char note, char velocity)
++{
+     if(velocity) {
+         for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart) {
+             if(chan == part[npart]->Prcvchn) {
+@@ -890,7 +939,7 @@
+         activeNotes[(int)note] = 1;
+     }
+     else
+-        this->noteOff(chan, note);
++        this->noteOffRaw(chan, note);
+     HDDRecorder.triggernow();
+ }
+ 
+@@ -899,6 +948,14 @@
+  */
+ void Master::noteOff(char chan, char note)
+ {
++    arpSync();
++    if(chan == Parp_channel && arp.playNote(note, 0))
++        return;
++    noteOffRaw(chan, note);
++}
++
++void Master::noteOffRaw(char chan, char note)
++{
+     for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart)
+         if((chan == part[npart]->Prcvchn) && part[npart]->Penabled)
+             part[npart]->NoteOff(note);
+@@ -906,10 +963,59 @@
+ }
+ 
+ /*
++ * ZYNNM XT arpeggiator. Everything here runs on the audio thread: the MIDI input, the OSC messages that change the
++ * parameters and AudioOut all run there, so the arpeggiator needs no extra locking.
++ */
++void Master::arpSink(void *user, const ZynArp::MidiEvent &ev)
++{
++    Master *m = static_cast<Master *>(user);
++    if(ev.isNoteOn())
++        m->noteOnRaw((char)ev.channel(), (char)ev.note, (char)ev.velocity);
++    else
++        m->noteOffRaw((char)ev.channel(), (char)ev.note);
++}
++
++void Master::arpSync()
++{
++    if(arpChannelApplied != Parp_channel) {
++        arp.allNotesOff();                    // the sounding note ends on the old channel
++        arp.setChannel(Parp_channel);
++        arpChannelApplied = Parp_channel;
++    }
++    if(arp.enabled() != Parp_enabled) {
++        arp.setEnabled(Parp_enabled);         // switching off ends the sounding note and forgets the held keys
++        fprintf(stderr, "[ARP] %s (interval %d, step %d, octaves %d, channel %d)\n", Parp_enabled ? "on" : "off",
++                Parp_interval, Parp_step, Parp_octaves, Parp_channel);
++    }
++    if((int)arp.interval() != Parp_interval)
++        arp.setInterval((ZynArp::Interval)Parp_interval);
++    if(arp.step() != Parp_step)
++        arp.setStep(Parp_step);
++    if(arp.octaveRepeats() != Parp_octaves)
++        arp.setOctaveRepeats(Parp_octaves);
++    arp.setBpm(arpHostBpm > 1.0 ? arpHostBpm : (double)Parp_bpm);
++}
++
++void Master::arpTick(double seconds)
++{
++    arpSync();
++    arp.tick(seconds);
++}
++
++void Master::setArpHostBpm(double bpm)
++{
++    arpHostBpm = bpm;
++}
++
++/*
+  * Pressure Messages (velocity=0 for NoteOff)
+  */
+ void Master::polyphonicAftertouch(char chan, char note, char velocity)
+ {
++    if(chan == Parp_channel && arp.enabled()) {
++        arp.setPressure(note, velocity);
++        return;
++    }
+     if(velocity) {
+         for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart)
+             if(chan == part[npart]->Prcvchn)
+@@ -928,6 +1034,8 @@
+ {
+     if(frozenState)
+         return;
++    if(chan == Parp_channel && (type == C_allnotesoff || type == C_allsoundsoff))
++        arp.allNotesOff();
+     automate.handleMidi(chan, type, par);
+     if((type == C_dataentryhi) || (type == C_dataentrylo)
+        || (type == C_nrpnhi) || (type == C_nrpnlo)) { //Process RPN and NRPN by the Master (ignore the chan)
+@@ -1147,6 +1255,9 @@
+     if(!runOSC(outl, outr, false))
+         return false;
+ 
++    //ZYNNM XT: the arpeggiator plays the steps that fall into this buffer (before the parts compute it)
++    arpTick((double)synth.buffersize / (double)synth.samplerate);
++
+ 
+     //Handle watch points
+     if(bToU)
+@@ -1411,6 +1522,7 @@
+  */
+ void Master::ShutUp()
+ {
++    arp.allNotesOff();
+     for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart) {
+         part[npart]->cleanup();
+         fakepeakpart[npart] = 0;
+@@ -1458,6 +1570,12 @@
+ void Master::add2XML(XMLwrapper& xml)
+ {
+     xml.addpar("volume", Pvolume);
++    xml.addparbool("arp_enabled", Parp_enabled ? 1 : 0);
++    xml.addpar("arp_interval", Parp_interval);
++    xml.addpar("arp_step", Parp_step);
++    xml.addpar("arp_octaves", Parp_octaves);
++    xml.addpar("arp_channel", Parp_channel);
++    xml.addpar("arp_bpm", Parp_bpm);
+     xml.addpar("key_shift", Pkeyshift);
+     xml.addparbool("nrpn_receive", ctl.NRPN.receive);
+ 
+@@ -1574,6 +1692,12 @@
+ void Master::getfromXML(XMLwrapper& xml)
+ {
+     setPvolume(xml.getpar127("volume", Pvolume));
++    Parp_enabled  = xml.getparbool("arp_enabled", Parp_enabled ? 1 : 0) != 0;
++    Parp_interval = xml.getpar("arp_interval", Parp_interval, 0, ZynArp::kNumIntervals - 1);
++    Parp_step     = xml.getpar("arp_step", Parp_step, -3, 3);
++    Parp_octaves  = xml.getpar("arp_octaves", Parp_octaves, 1, 4);
++    Parp_channel  = xml.getpar("arp_channel", Parp_channel, 0, 15);
++    Parp_bpm      = xml.getpar("arp_bpm", Parp_bpm, 20, 300);
+     setPkeyshift(xml.getpar127("key_shift", Pkeyshift));
+     ctl.NRPN.receive = xml.getparbool("nrpn_receive", ctl.NRPN.receive);
+ 
+--- a/src/Misc/CMakeLists.txt
++++ b/src/Misc/CMakeLists.txt
+@@ -5,6 +5,7 @@
+     Misc/BankDb.cpp
+ 	Misc/Config.cpp
+ 	Misc/Master.cpp
++	Misc/ZynArp.h
+ 	Misc/Microtonal.cpp
+ 	Misc/Part.cpp
+ 	Misc/Util.cpp
+--- a/src/Plugin/ZynAddSubFX/DistrhoPluginInfo.h
++++ b/src/Plugin/ZynAddSubFX/DistrhoPluginInfo.h
+@@ -39,6 +39,7 @@
+ #define DISTRHO_PLUGIN_WANT_PROGRAMS    1
+ #define DISTRHO_PLUGIN_WANT_STATE       1
+ #define DISTRHO_PLUGIN_WANT_FULL_STATE  1
++#define DISTRHO_PLUGIN_WANT_TIMEPOS     1   // host tempo for the arpeggiator
+ 
+ enum Parameters {
+     kParamSlot1,
+--- a/src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp
++++ b/src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp
+@@ -413,6 +413,11 @@
+             mutex.lock();
+         }
+ 
++        {   // ZYNNM XT arpeggiator: tempo of the host; without a host tempo the arpeggiator uses its own BPM (default 120)
++            const TimePosition& zpos = getTimePosition();
++            master->setArpHostBpm((zpos.bbt.valid && zpos.bbt.beatsPerMinute > 1.0) ? zpos.bbt.beatsPerMinute : 0.0);
++        }
++
+         uint32_t framesOffset = 0;
+ 
+         for (uint32_t i=0; i<midiEventCount; ++i)
+--- a/DPF/distrho/src/DistrhoPluginVST.cpp
++++ b/DPF/distrho/src/DistrhoPluginVST.cpp
+@@ -750,7 +750,8 @@
+ 
+             if (vstTimeInfo->flags & (kVstPpqPosValid|kVstTimeSigValid))
+             {
+-                const int    ppqPerBar = vstTimeInfo->timeSigNumerator * 4 / vstTimeInfo->timeSigDenominator;
++                int ppqPerBar = (vstTimeInfo->timeSigDenominator > 0) ? (vstTimeInfo->timeSigNumerator * 4 / vstTimeInfo->timeSigDenominator) : 4;
++                if (ppqPerBar < 1) ppqPerBar = 4;
+                 const double barBeats  = (std::fmod(vstTimeInfo->ppqPos, ppqPerBar) / ppqPerBar) * vstTimeInfo->timeSigDenominator;
+                 const double rest      =  std::fmod(barBeats, 1.0);
+ 
