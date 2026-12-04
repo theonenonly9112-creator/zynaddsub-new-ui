@@ -1,4 +1,5 @@
-name: Build Windows 32-bit (stage 36, SEQUENCE tab with ARPEGGIATOR)
+name: Build Windows 32-bit (stage 37, preset load fix)
+# stage 37 — fixes preset / bank loading: the engine editors (deleted by GUI::raiseUi on every load) are opened again, hidden tabs are refreshed.
 # stage 36 — adds the SEQUENCE tab with an ARPEGGIATOR sub tab (Enable, step length, direction, octaves, MIDI channel, tempo). Header only (ArpPanel.h), no new .cpp.
 # stage 35 — adds the ZynArp arpeggiator to the engine (ZynArp.h must be in the repository, next to the .tar.bz2): every MIDI input
 # goes through Master::noteOn/noteOff, the clock ticks in Master::AudioOut, the VST takes the tempo of the host (default 120).
@@ -7268,6 +7269,79 @@ jobs:
           print('stage 36 patches applied')
           PYEOF
           grep -n "SEQUENCE\|g_pages\[5\]" src/UI/UnifiedShell.cpp | head -20
+      - name: "Stage 37 (preset / bank load: the engine editors are rebuilt, hidden tabs are refreshed)"
+        run: |
+          cd zynaddsubfx-3.0.3
+          # ROOT CAUSE of the broken preset change: when an instrument is loaded (bank, Open preset), the middleware sends
+          # /damage "/partN/". GUI::raiseUi (Connection.cpp) answers with partui->showparameters(0,-1), which DELETES the
+          # ADD / SUB / PAD editors, and expects the user to open them again. In the single-window layout the editors live
+          # inside the ENGINES tab, so the tab keeps a dead picture of the old editor (nothing behind it, no knob reacts)
+          # and the new preset never shows. This step opens the right editor again after the load and refreshes the tabs.
+          python3 - <<'PYEOF'
+          def rd(p):
+              return open(p).read()
+          def wr(p, s):
+              open(p, 'w').write(s)
+          def sub1(path, old, new, n=1):
+              s = rd(path)
+              c = s.count(old)
+              assert c == n, (path, old[:80], c)
+              wr(path, s.replace(old, new))
+
+          # 1. Connection.cpp: after the part was loaded and the old editors were deleted, ask the shell to rebuild them
+          CC = 'src/UI/Connection.cpp'
+          sub1(CC, '#include "MasterUI.h"\n', '#include "MasterUI.h"\n#include "UnifiedShell.h"\n')
+          sub1(CC, '                mui->partui->showparameters(0,-1);\n                mui->npartcounter->do_callback();\n',
+               '                mui->partui->showparameters(0,-1);\n                mui->npartcounter->do_callback();\n                zyn_after_part_load();   // ZYNNM XT: rebuild the engine editor that showparameters(0,-1) just deleted\n')
+
+          # 2. UnifiedShell.h: the new entry point
+          with open('src/UI/UnifiedShell.h', 'a') as f:
+              f.write('\n// instrument (preset) was loaded into the shown part: open the engine editor again and refresh the tabs\nvoid zyn_after_part_load();\n')
+
+          # 3. UnifiedShell.cpp: the work itself (appended at the end of the file, so it does not depend on the other stages)
+          with open('src/UI/UnifiedShell.cpp', 'a') as f:
+              f.write(r'''
+          // ---- ZYNNM XT stage 37: rebuild the engine editor after a preset / bank load ----
+          static void zyn_reopen_engine_cb(void *)
+          {
+              if(!g_ui || !g_ui->partui || !g_engine)
+                  return;
+              PartUI *p = g_ui->partui;
+              Fl_Check_Button *on[3] = {p->adsynenabledcheck, p->subsynenabledcheck, p->padsynenabledcheck};
+              int e = -1;
+              for(int i = 0; i < 3 && e < 0; ++i)             // the engine button that was selected before the load ...
+                  if(g_engbtn[i] && g_engbtn[i]->value() && on[i] && on[i]->value())
+                      e = i;
+              for(int i = 0; i < 3 && e < 0; ++i)             // ... else the first engine the new preset has switched on
+                  if(on[i] && on[i]->value())
+                      e = i;
+              if(e >= 0)
+                  p->showparameters(0, e);                    // creates the editor again and docks it into the ENGINES tab
+              if(g_ui->osc)
+                  g_ui->osc->damage("/");                     // every widget that is on screen now asks the synth for its value
+              g_engine->redraw();
+          }
+
+          void zyn_after_part_load()
+          {
+              if(!g_engine)                                   // classic / small layout: nothing is docked
+                  return;
+              g_engine->redraw();                             // wipe the picture of the deleted editor at once
+              // the backend tells the UI which engines the new preset uses a moment after the load, so wait a little
+              Fl::remove_timeout(zyn_reopen_engine_cb);
+              Fl::add_timeout(0.5, zyn_reopen_engine_cb);
+          }
+          ''')
+
+          # 4. tabs that were hidden while the preset loaded were skipped by damage() (it only updates widgets that are
+          #    visible), so they kept the old values. Refresh the page that is opened.
+          sub1('src/UI/UnifiedShell.cpp',
+               '    show_page((int)(intptr_t)d);\n    if((int)(intptr_t)d == 2)\n        prepare_matrix();\n',
+               '    show_page((int)(intptr_t)d);\n    if((int)(intptr_t)d == 2)\n        prepare_matrix();\n'
+               '    if(g_ui && g_ui->osc)\n        g_ui->osc->damage("/");      // ZYNNM XT stage 37: show the values of the loaded preset\n')
+          print('stage 37 patches applied')
+          PYEOF
+          grep -n "zyn_after_part_load" src/UI/Connection.cpp src/UI/UnifiedShell.h src/UI/UnifiedShell.cpp
       - name: Configure
         run: |
           cd zynaddsubfx-3.0.3
