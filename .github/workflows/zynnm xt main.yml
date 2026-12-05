@@ -8052,6 +8052,7 @@ jobs:
                '                             ctl.filterq.relq * ctl.mod_sub_q);\n')
           sub1('src/Synth/SUBnote.cpp',
                '    if(ABOVE_AMPLITUDE_THRESHOLD(oldamplitude, newamplitude))\n'
+               '        // Amplitude interpolation\n'
                '        for(int i = 0; i < synth.buffersize; ++i) {\n'
                '            float tmpvol = INTERPOLATE_AMPLITUDE(oldamplitude,\n'
                '                                                 newamplitude,\n'
