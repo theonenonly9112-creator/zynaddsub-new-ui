@@ -1,0 +1,423 @@
+name: Build Windows 32-bit (stage 38, Modulation Matrix & Step LFOs in PANEL tab)
+# stage 36 — adds the SEQUENCE tab with an ARPEGGIATOR sub tab (Enable, step length, direction, octaves, MIDI channel, tempo). Header only (ArpPanel.h), no new .cpp.
+# stage 35 — adds the ZynArp arpeggiator to the engine (ZynArp.h must be in the repository, next to the .tar.bz2): every MIDI input
+# goes through Master::noteOn/noteOff, the clock ticks in Master::AudioOut, the VST takes the tempo of the host (default 120).
+# No new .cpp file: ZynArp.h is header-only and is compiled inside Master.cpp. Everything else is stage 34.
+# stage 34 — adds ModernKnob (dark neon-green knobs) to the Amplitude, Filter and Frequency dials; everything else is stage 33.
+# stage 33 — exe: no OSC port (editor in-process). VST: editor is a separate process, so the plugin keeps its OSC server,
+# bound to 127.0.0.1 only (IPv4 and IPv6) so Windows Firewall is not asked
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          suppress-deprecation-warnings: msystem-mingw32
+          install: >-
+            base-devel
+            curl
+            tar
+            bzip2
+            zip
+            python
+            mingw-w64-i686-toolchain
+            mingw-w64-i686-cmake
+            mingw-w64-i686-ninja
+            mingw-w64-i686-zlib
+            mingw-w64-i686-pkgconf
+      - name: Build fftw
+        run: |
+          mkdir -p $HOME/deps && cd $HOME/deps
+          curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
+          tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --with-our-malloc --disable-fortran
+          make -j4 && make install
+      - name: Build portaudio
+        run: |
+          # MSYS2 no longer ships mingw-w64-i686-portaudio, so it is built here like fftw
+          cd $HOME/deps
+          curl -fLO https://files.portaudio.com/archives/pa_stable_v190700_20210406.tgz
+          tar xzf pa_stable_v190700_20210406.tgz && cd portaudio
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --disable-cxx --with-winapi=wmme,directx
+          make -j4 && make install
+          ls /mingw32/lib/pkgconfig/portaudio-2.0.pc
+      - name: Build mxml
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
+          tar xzf mxml-2.12.tar.gz && cd mxml-2.12
+          CFLAGS="-include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
+          make libmxml.a
+          cp mxml.h /mingw32/include/
+          cp libmxml.a /mingw32/lib/
+          mkdir -p /mingw32/lib/pkgconfig
+          cat > /mingw32/lib/pkgconfig/mxml.pc <<PCEOF
+          prefix=/mingw32
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+          Name: mxml
+          Description: Mini-XML library
+          Version: 2.12
+          Libs: -L\${libdir} -lmxml
+          Cflags: -I\${includedir}
+          PCEOF
+      - name: Build liblo
+        env:
+          CFLAGS: -O2 -Wno-error=implicit-function-declaration -Wno-error=int-conversion
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
+          tar xzf liblo-0.32.tar.gz && cd liblo-0.32
+          python3 - <<'PYEOF'
+          import re
+          p = 'src/server.c'
+          s = open(p).read()
+          n = len(re.findall(r'\bbind\s*\(', s))
+          print('liblo server.c: bind() calls found:', n)
+          if n == 0:
+              print('WARNING: no bind() call found, liblo keeps listening on every address')
+          else:
+              s = re.sub(r'\bbind\s*\(', 'zyn_bind_loopback(', s)
+              helper = r'''
+          #ifdef _WIN32
+          #include <ws2tcpip.h>
+          #endif
+          /* ZYNNM XT: a socket that would listen on "any address" listens on this computer only (127.0.0.1),
+             so the firewall does not ask whether the program may act as a server on the network */
+          static int zyn_bind_loopback(int fd, const struct sockaddr *addr, int len)
+          {
+              if(addr && addr->sa_family == AF_INET && len >= (int)sizeof(struct sockaddr_in)) {
+                  struct sockaddr_in a4;
+                  memcpy(&a4, addr, sizeof(a4));
+                  if(a4.sin_addr.s_addr == htonl(INADDR_ANY)) {
+                      a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                      return bind(fd, (struct sockaddr *)&a4, len);
+                  }
+              }
+              if(addr && addr->sa_family == AF_INET6 && len >= (int)sizeof(struct sockaddr_in6)) {
+                  struct sockaddr_in6 a6;
+                  static const unsigned char zero16[16] = {0};
+                  memcpy(&a6, addr, sizeof(a6));
+                  if(memcmp(&a6.sin6_addr, zero16, 16) == 0) {
+                      a6.sin6_addr = in6addr_loopback;
+                      return bind(fd, (struct sockaddr *)&a6, len);
+                  }
+              }
+              return bind(fd, addr, len);
+          }
+          '''
+              lines = s.split('\n')
+              last = 0
+              for i, l in enumerate(lines[:250]):
+                  if l.startswith('#include'):
+                      last = i
+              lines.insert(last + 1, helper)
+              open(p, 'w').write('\n'.join(lines))
+              print('liblo server.c patched: bind() now goes through zyn_bind_loopback')
+          PYEOF
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --disable-tests --disable-examples --disable-tools
+          make -j4 && make install
+      - name: Build fltk
+        run: |
+          cd $HOME/deps
+          curl -fLO https://www.fltk.org/pub/fltk/1.3.9/fltk-1.3.9-source.tar.gz
+          tar xzf fltk-1.3.9-source.tar.gz && cd fltk-1.3.9
+          ./configure --prefix=/mingw32 --disable-gl
+          make -j4 && make install
+      - name: Unpack source
+        run: |
+          # psed = sed -i that prints a visible warning when a patch changed nothing
+          psed() {
+            cp "$2" "$2.orig"
+            sed -i "$1" "$2"
+            if cmp -s "$2" "$2.orig"; then echo "::warning::PATCH DID NOT APPLY: $2 :: $1"; fi
+            rm -f "$2.orig"
+          }
+          tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2
+          cd zynaddsubfx-3.0.3
+          psed 's|COMMAND ${FLTK_CONFIG} --use-images --ldflags|COMMAND sh ${FLTK_CONFIG} --use-images --ldflags|' src/CMakeLists.txt
+          psed 's|string(STRIP ${FLTK_LDFLAGS} FLTK_LIBRARIES)|if(NOT FLTK_LDFLAGS)\n\t\t\tset(FLTK_LDFLAGS "-mwindows -lfltk_images -lfltk_png -lfltk_z -lfltk_jpeg -lfltk -lole32 -luuid -lcomctl32 -lwsock32 -lm -lgdi32 -lcomdlg32")\n\t\tendif()\n\t\tstring(STRIP "${FLTK_LDFLAGS}" FLTK_LIBRARIES)\n\t\tstring(REPLACE "-mwindows" "-mconsole" FLTK_LIBRARIES "${FLTK_LIBRARIES}")|' src/CMakeLists.txt
+          sed -n 363,375p src/CMakeLists.txt
+          psed 's|^fl_open_display();$|\\#ifndef _WIN32\nfl_open_display();\n\\#endif|' src/UI/MasterUI.fl
+          grep -n -B1 -A1 "fl_open_display" src/UI/MasterUI.fl
+          psed 's/\([^.>_a-zA-Z0-9]\)index(/\1strchr(/g' src/UI/Fl_Osc_Tree.H
+          grep -n "strchr(" src/UI/Fl_Osc_Tree.H
+          cat > src/crashreport.h <<'CRASHEOF'
+          #pragma once
+          #ifdef WIN32
+          #include <windows.h>
+          #include <dbghelp.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <io.h>
+
+          typedef BOOL    (WINAPI *zyn_SymInitialize_t)(HANDLE, const char *, BOOL);
+          typedef BOOL    (WINAPI *zyn_SymFromAddr_t)(HANDLE, DWORD64, DWORD64 *, SYMBOL_INFO *);
+          typedef BOOL    (WINAPI *zyn_StackWalk64_t)(DWORD, HANDLE, HANDLE, void *, void *,
+                                                      void *, void *, void *, void *);
+          typedef DWORD   (WINAPI *zyn_SymSetOptions_t)(DWORD);
+          typedef void *  (WINAPI *zyn_SymFunctionTableAccess64_t)(HANDLE, DWORD64);
+          typedef DWORD64 (WINAPI *zyn_SymGetModuleBase64_t)(HANDLE, DWORD64);
+
+          static CONTEXT       zyn_crash_ctx;
+          static unsigned long zyn_crash_base = 0;
+
+          /* runs on a fresh thread, because the crashed thread may have no stack left */
+          static DWORD WINAPI zyn_walk_thread(LPVOID param)
+          {
+              HANDLE thr = (HANDLE)param;
+              HMODULE dh = LoadLibraryA("dbghelp.dll");
+              if(!dh)
+                  return 0;
+              zyn_SymInitialize_t pSymInitialize = (zyn_SymInitialize_t)GetProcAddress(dh, "SymInitialize");
+              zyn_SymFromAddr_t pSymFromAddr = (zyn_SymFromAddr_t)GetProcAddress(dh, "SymFromAddr");
+              zyn_StackWalk64_t pStackWalk64 = (zyn_StackWalk64_t)GetProcAddress(dh, "StackWalk64");
+              zyn_SymSetOptions_t pSymSetOptions = (zyn_SymSetOptions_t)GetProcAddress(dh, "SymSetOptions");
+              zyn_SymFunctionTableAccess64_t pFuncTable =
+                  (zyn_SymFunctionTableAccess64_t)GetProcAddress(dh, "SymFunctionTableAccess64");
+              zyn_SymGetModuleBase64_t pModBase =
+                  (zyn_SymGetModuleBase64_t)GetProcAddress(dh, "SymGetModuleBase64");
+              if(!(pSymInitialize && pSymFromAddr && pStackWalk64 && pFuncTable && pModBase))
+                  return 0;
+              HANDLE proc = GetCurrentProcess();
+              if(pSymSetOptions)
+                  pSymSetOptions(0x2); /* SYMOPT_UNDNAME */
+              pSymInitialize(proc, NULL, TRUE);
+              CONTEXT ctx = zyn_crash_ctx;
+              STACKFRAME64 frame;
+              memset(&frame, 0, sizeof(frame));
+              frame.AddrPC.Offset    = ctx.Eip;
+              frame.AddrPC.Mode      = AddrModeFlat;
+              frame.AddrFrame.Offset = ctx.Ebp;
+              frame.AddrFrame.Mode   = AddrModeFlat;
+              frame.AddrStack.Offset = ctx.Esp;
+              frame.AddrStack.Mode   = AddrModeFlat;
+              for(int i = 0; i < 30; i++) {
+                  if(!pStackWalk64(0x14c, proc, thr, &frame, &ctx, NULL,
+                                   (void *)pFuncTable, (void *)pModBase, NULL))
+                      break;
+                  if(frame.AddrPC.Offset == 0)
+                      break;
+                  union { SYMBOL_INFO s; char pad[sizeof(SYMBOL_INFO) + 300]; } u;
+                  memset(&u, 0, sizeof(u));
+                  u.s.SizeOfStruct = sizeof(SYMBOL_INFO);
+                  u.s.MaxNameLen   = 299;
+                  DWORD64 disp = 0;
+                  unsigned long pc = (unsigned long)frame.AddrPC.Offset;
+                  if(pSymFromAddr(proc, frame.AddrPC.Offset, &disp, &u.s))
+                      fprintf(stderr, "[CRASH]  #%d %s +0x%lX (0x%08lX)\n",
+                              i, u.s.Name, (unsigned long)disp, pc);
+                  else
+                      fprintf(stderr, "[CRASH]  #%d 0x%08lX (offset 0x%lX)\n", i, pc, pc - zyn_crash_base);
+              }
+              fflush(stderr);
+              return 0;
+          }
+
+          static LONG WINAPI zyn_crash_handler(EXCEPTION_POINTERS *ep)
+          {
+              unsigned long base = (unsigned long)GetModuleHandle(NULL);
+              unsigned long addr = (unsigned long)ep->ExceptionRecord->ExceptionAddress;
+              zyn_crash_base = base;
+              zyn_crash_ctx  = *ep->ContextRecord;
+              fprintf(stderr, "\n[CRASH] exception code 0x%08lX at 0x%08lX (exe base 0x%08lX)\n",
+                      (unsigned long)ep->ExceptionRecord->ExceptionCode, addr, base);
+              fflush(stderr);
+              HANDLE self = NULL;
+              DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                              &self, 0, FALSE, DUPLICATE_SAME_ACCESS);
+              HANDLE t = CreateThread(NULL, 0, zyn_walk_thread, (LPVOID)self, 0, NULL);
+              if(t)
+                  WaitForSingleObject(t, 30000);
+              fflush(stderr);
+              return EXCEPTION_EXECUTE_HANDLER;
+          }
+          /* write everything the program prints (stdout and stderr) into a log file next to the exe,
+             so the text is still there after a crash closes the console window */
+          static void zyn_open_log(const char *name)
+          {
+              char path[MAX_PATH + 32];
+              memset(path, 0, sizeof(path));
+              GetModuleFileNameA(NULL, path, MAX_PATH);
+              char *slash = strrchr(path, '\\');
+              if(slash)
+                  slash[1] = '\0';
+              else
+                  path[0] = '\0';
+              strcat(path, name);
+              if(freopen(path, "w", stdout)) {
+                  setvbuf(stdout, NULL, _IONBF, 0);
+                  _dup2(_fileno(stdout), _fileno(stderr));
+                  setvbuf(stderr, NULL, _IONBF, 0);
+              }
+          }
+          #endif
+          CRASHEOF
+          psed 's|^GUI::ui_handle_t gui;$|#include "crashreport.h"\nGUI::ui_handle_t gui;|' src/main.cpp
+          psed 's|^    int noui = 0;$|    int noui = 0;\n#ifdef WIN32\n    SetUnhandledExceptionFilter(zyn_crash_handler);\n    zyn_open_log("zyn-log.txt");\n#endif|' src/main.cpp
+          grep -n "crashreport\|zyn_crash_handler" src/main.cpp
+          psed '0,/uToB->write("\/freeze_state","");/s|uToB->write("/freeze_state","");|&\n    fprintf(stderr, "[SAVE] asking backend to freeze\\n");|' src/Misc/MiddleWare.cpp
+          psed '0,/assert(tries < 10000);/s|assert(tries < 10000);|fprintf(stderr, "[SAVE] wait finished after %d tries (10000 = backend never answered)\\n", tries);\n    assert(tries < 10000);|' src/Misc/MiddleWare.cpp
+          psed 's|^\( *\)int res = master->part\[npart\]->saveXML(fname.c_str());|\1fprintf(stderr, "[SAVE] writing file: %s\\n", fname.c_str());\n\1int res = master->part[npart]->saveXML(fname.c_str());\n\1fprintf(stderr, "[SAVE] write finished, result %d\\n", res);|' src/Misc/MiddleWare.cpp
+          grep -n "\[SAVE\]" src/Misc/MiddleWare.cpp
+          psed 's|^filename=fl_file_chooser("Save:","({\*.xiz})",NULL,0);$|&\nfprintf(stderr, "[SAVE] UI: chooser returned\\\\n");|' src/UI/MasterUI.fl
+          psed 's|^filename=fl_filename_setext(filename,".xiz");$|&\nfprintf(stderr, "[SAVE] UI: file name is %s\\\\n", filename);|' src/UI/MasterUI.fl
+          psed 's|^osc->write("/save_xiz", "is", npart, filename);$|fprintf(stderr, "[SAVE] UI: sending save request\\\\n");\n&\nfprintf(stderr, "[SAVE] UI: request sent\\\\n");|' src/UI/MasterUI.fl
+          grep -n "\[SAVE\] UI" src/UI/MasterUI.fl
+          cat > DPF/distrho/src/zyn_vst_editor.h <<'VSTEOF'
+          #ifndef ZYN_VST_EDITOR_H_INCLUDED
+          #define ZYN_VST_EDITOR_H_INCLUDED
+
+          #if DISTRHO_OS_WINDOWS
+
+          #ifndef WIN32_LEAN_AND_MEAN
+          # define WIN32_LEAN_AND_MEAN
+          #endif
+          #include <windows.h>
+          #include <stdio.h>
+          #include <string.h>
+
+          static void zyn_editor_anchor() {}
+
+          static HMODULE zyn_this_module()
+          {
+              HMODULE hm = NULL;
+              GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 (LPCSTR)&zyn_editor_anchor, &hm);
+              return hm;
+          }
+
+          static LRESULT CALLBACK zyn_panel_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+          {
+              switch(m) {
+              case WM_ERASEBKGND: {
+                  RECT r;
+                  GetClientRect(h, &r);
+                  HBRUSH b = CreateSolidBrush(RGB(14, 18, 24));
+                  FillRect((HDC)w, &r, b);
+                  DeleteObject(b);
+                  return 1;
+              }
+              case WM_PAINT: {
+                  PAINTSTRUCT ps;
+                  HDC dc = BeginPaint(h, &ps);
+                  SetBkMode(dc, TRANSPARENT);
+                  SetTextColor(dc, RGB(0, 230, 120));
+                  const char *t1 = "ZynAddSubFX editor";
+                  const char *t2 = "Loading the editor ...";
+                  const char *t3 = "";
+                  TextOutA(dc, 12, 12, t1, (int)strlen(t1));
+                  TextOutA(dc, 12, 40, t2, (int)strlen(t2));
+                  TextOutA(dc, 12, 64, t3, (int)strlen(t3));
+                  EndPaint(h, &ps);
+                  return 0;
+              }
+              }
+              return DefWindowProcA(h, m, w, l);
+          }
+
+          class ZynExtEditor
+          {
+          public:
+              ZynExtEditor() : fHwnd(NULL), fProc(NULL)
+              {
+                  fRect.top    = 0;
+                  fRect.left   = 0;
+                  fRect.bottom = 912;
+                  fRect.right  = 1366;
+              }
+
+              ~ZynExtEditor()
+              {
+                  close();
+              }
+
+              ERect *rect()
+              {
+                  return &fRect;
+              }
+
+              void open(void *parent, int oscPort)
+              {
+                  close();
+
+                  HMODULE mod = zyn_this_module();
+
+                  WNDCLASSA wc;
+                  memset(&wc, 0, sizeof(wc));
+                  wc.lpfnWndProc   = zyn_panel_proc;
+                  wc.hInstance     = (HINSTANCE)mod;
+                  wc.hCursor       = LoadCursorA(NULL, IDC_ARROW);
+                  wc.lpszClassName = "ZynRemotePanel";
+                  RegisterClassA(&wc); // fails harmlessly if it already exists
+
+                  fHwnd = CreateWindowExA(0, "ZynRemotePanel", "", WS_CHILD | WS_VISIBLE,
+                                          0, 0, 1366, 912, (HWND)parent, NULL, (HINSTANCE)mod, NULL);
+
+                  launch(mod, oscPort);
+              }
+
+              void close()
+              {
+                  if(fProc) {
+                      TerminateProcess(fProc, 0);
+                      WaitForSingleObject(fProc, 1000);
+                      CloseHandle(fProc);
+                      fProc = NULL;
+                  }
+                  if(fHwnd) {
+                      DestroyWindow(fHwnd);
+                      fHwnd = NULL;
+                      UnregisterClassA("ZynRemotePanel", (HINSTANCE)zyn_this_module()); // fails harmlessly if another instance still uses it
+                  }
+              }
+
+          private:
+              HWND   fHwnd;
+              HANDLE fProc;
+              ERect  fRect;
+
+              void launch(HMODULE mod, int oscPort)
+              {
+                  char dir[MAX_PATH + 4];
+                  memset(dir, 0, sizeof(dir));
+                  GetModuleFileNameA(mod, dir, MAX_PATH);
+                  char *slash = strrchr(dir, '\\');
+                  if(slash)
+                      slash[1] = '\0';
+                  else
+                      dir[0] = '\0';
+
+                  char exe[MAX_PATH + 64];
+                  snprintf(exe, sizeof(exe), "%szynaddsubfx-ext-gui.exe", dir);
+
+                  char cmd[2 * MAX_PATH + 160];
+                  snprintf(cmd, sizeof(cmd), "\"%s\" --embed %llu --title \"ZynAddSubFX\" osc.udp://127.0.0.1:%d/",
+                           exe, (unsigned long long)(size_t)fHwnd, oscPort);
+
+                  STARTUPINFOA si;
+                  memset(&si, 0, sizeof(si));
+                  si.cb = sizeof(si);
+                  PROCESS_INFORMATION pi;
+                  memset(&pi, 0, sizeof(pi));
+
+                  if(CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0x08000000 /* CREATE_NO_WINDOW */, NULL, dir[0] ? dir : NULL, &si, &pi)) {
+                      fProc = pi.hProcess;
+                      CloseHandle(pi.hThread);
+                  } else {
+                      MessageBoxA(NULL, "Could not start zynaddsubfx-ext-gui.exe.\nIt must be in the same folder as the plugin file.",
+                                  "ZynAddSubFX", MB_OK);
+                  }
+              }
+         
