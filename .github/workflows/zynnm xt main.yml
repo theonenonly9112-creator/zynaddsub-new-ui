@@ -1,4 +1,4 @@
-name: Build Windows 32-bit (stage 38, Modulation Matrix & Step LFOs in PANEL tab)
+name: Build Windows 32-bit (stage 40, knob.png style dials + thin neon-green sliders in ADD/SUB/PAD)
 # stage 36 — adds the SEQUENCE tab with an ARPEGGIATOR sub tab (Enable, step length, direction, octaves, MIDI channel, tempo). Header only (ArpPanel.h), no new .cpp.
 # stage 35 — adds the ZynArp arpeggiator to the engine (ZynArp.h must be in the repository, next to the .tar.bz2): every MIDI input
 # goes through Master::noteOn/noteOff, the clock ticks in Master::AudioOut, the VST takes the tempo of the host (default 120).
@@ -7364,7 +7364,7 @@ jobs:
           print('stage 37 patches applied')
           PYEOF
           grep -n "zyn_after_part_load" src/UI/Connection.cpp src/UI/UnifiedShell.h src/UI/UnifiedShell.cpp
-      - name: "Stage 38 (Modulation Matrix & 4x16-step LFOs in PANEL tab, post-oscillator targets only)"
+      - name: "Stage 38-39 (Modulation Matrix - Filter fix + ADD 8-voice / SUB / PAD / FX post-oscillator targets)"
         run: |
           cd zynaddsubfx-3.0.3
 
@@ -7374,10 +7374,8 @@ jobs:
           // ModMatrix.h - ZYNNM XT Modulation Matrix & Step LFO DSP Engine (header-only)
           //
           // CRITICAL ARCHITECTURAL RULE:
-          //   Targets are strictly post-oscillator parameters ONLY:
-          //     Filter Cutoff, Resonance, Amplitude, Pan, Unison Detune, FX Mix/Drive.
-          //   Oscillator parameters (Wavetable Position, Harmonics, Base Pitch) are NEVER
-          //   modulated here to prevent CPU spikes and audio glitches.
+          //   Targets are strictly post-oscillator / effect parameters ONLY:
+          //   No Wavetable Position, no Harmonics, no Base Pitch.
 
           #include <cmath>
           #include <cstring>
@@ -7404,7 +7402,7 @@ jobs:
                   kNumSources = 9
               };
 
-              // Strictly post-oscillator safe targets
+              // Strictly post-oscillator & effect targets ONLY
               enum Target {
                   kDstNone         = 0,
                   kDstFilterCutoff = 1,
@@ -7413,7 +7411,35 @@ jobs:
                   kDstPan          = 4,
                   kDstUnisonDetune = 5,
                   kDstFxMixDrive   = 6,
-                  kNumTargets      = 7
+                  kDstAddV1Cutoff  = 7,
+                  kDstAddV2Cutoff  = 8,
+                  kDstAddV3Cutoff  = 9,
+                  kDstAddV4Cutoff  = 10,
+                  kDstAddV5Cutoff  = 11,
+                  kDstAddV6Cutoff  = 12,
+                  kDstAddV7Cutoff  = 13,
+                  kDstAddV8Cutoff  = 14,
+                  kDstAddV1Res     = 15,
+                  kDstAddV2Res     = 16,
+                  kDstAddV3Res     = 17,
+                  kDstAddV4Res     = 18,
+                  kDstAddV5Res     = 19,
+                  kDstAddV6Res     = 20,
+                  kDstAddV7Res     = 21,
+                  kDstAddV8Res     = 22,
+                  kDstSubCutoff    = 23,
+                  kDstSubRes       = 24,
+                  kDstSubBandwidth = 25,
+                  kDstSubPan       = 26,
+                  kDstPadCutoff    = 27,
+                  kDstPadRes       = 28,
+                  kDstPadPan       = 29,
+                  kDstDistDrive    = 30,
+                  kDstDistLevel    = 31,
+                  kDstEchoPan      = 32,
+                  kDstReverbPan    = 33,
+                  kDstChorusPan    = 34,
+                  kNumTargets      = 35
               };
 
               struct LfoState {
@@ -7436,7 +7462,7 @@ jobs:
 
               struct Row {
                   int src;      // 0..8
-                  int dst;      // 0..6 (strictly post-oscillator)
+                  int dst;      // 0..34 (strictly post-oscillator / FX)
                   int amount;   // 0..127 (64 = 0%)
               };
 
@@ -7455,7 +7481,7 @@ jobs:
               {
                   heldNotes = 0;
                   for(int i = 0; i < kNumLfos; ++i) {
-                      lfos[i].rate   = 4;   // 1/8 note default
+                      lfos[i].rate   = 4;
                       lfos[i].smooth = 16;
                       lfos[i].phase  = 0.0;
                       lfos[i].out    = 0.0f;
@@ -7481,7 +7507,7 @@ jobs:
                   for(int r = 0; r < kNumRows; ++r) {
                       rows[r].src    = kSrcNone;
                       rows[r].dst    = kDstNone;
-                      rows[r].amount = 64;   // 0% bipolar
+                      rows[r].amount = 64;
                   }
 
                   for(int t = 0; t < kNumTargets; ++t)
@@ -7637,8 +7663,7 @@ jobs:
           #pragma once
           // ModMatrixPanel.h - ZYNNM XT PANEL tab > MODULATION sub-tab (Eclipsis-inspired)
           // Left Column:  4 LFO boxes (16-step graphic slider array, BPM-synced Rate knob, Smooth knob)
-          // Right Column: 8-row Routing Matrix (Source dropdown, Target dropdown [post-oscillator only], Amount knob)
-          // Header-only: compiled inside UnifiedShell.cpp and listed in src/UI/CMakeLists.txt.
+          // Right Column: 8-row Routing Matrix (Source dropdown, Target dropdown [post-oscillator/FX only], Amount knob)
 
           #include <FL/Fl.H>
           #include <FL/Fl_Box.H>
@@ -7870,7 +7895,7 @@ jobs:
                       {0}
                   };
 
-                  // CRITICAL ARCHITECTURAL RULE: Post-oscillator parameters ONLY!
+                  // CRITICAL ARCHITECTURAL RULE: Post-oscillator & FX parameters ONLY!
                   // (No Wavetable Position, no Harmonics, no Base Pitch)
                   static const Fl_Menu_Item dstItems[] = {
                       {"Off"},
@@ -7880,6 +7905,34 @@ jobs:
                       {"Pan"},
                       {"Unison Detune"},
                       {"FX Mix/Drive"},
+                      {"ADD V1 Cutoff"},
+                      {"ADD V2 Cutoff"},
+                      {"ADD V3 Cutoff"},
+                      {"ADD V4 Cutoff"},
+                      {"ADD V5 Cutoff"},
+                      {"ADD V6 Cutoff"},
+                      {"ADD V7 Cutoff"},
+                      {"ADD V8 Cutoff"},
+                      {"ADD V1 Res"},
+                      {"ADD V2 Res"},
+                      {"ADD V3 Res"},
+                      {"ADD V4 Res"},
+                      {"ADD V5 Res"},
+                      {"ADD V6 Res"},
+                      {"ADD V7 Res"},
+                      {"ADD V8 Res"},
+                      {"SUB Filter Cutoff"},
+                      {"SUB Resonance"},
+                      {"SUB Bandwidth"},
+                      {"SUB Pan"},
+                      {"PAD Filter Cutoff"},
+                      {"PAD Resonance"},
+                      {"PAD Pan"},
+                      {"Distortion Drive"},
+                      {"Distortion Level"},
+                      {"Echo Pan"},
+                      {"Reverb Pan"},
+                      {"Chorus Pan"},
                       {0}
                   };
 
@@ -7938,7 +7991,7 @@ jobs:
           };
           MODUEOF
 
-          # ---------------------------------------------------------------- 3. Wire DSP Engine into Master + CMake + Plugin
+          # ---------------------------------------------------------------- 3. Wire DSP Engine into Controller, Synths, Master, CMake
           python3 - <<'PYEOF'
           def rd(p):
               return open(p).read()
@@ -7954,13 +8007,121 @@ jobs:
           sub1('src/Misc/CMakeLists.txt', '\tMisc/ZynArp.h\n', '\tMisc/ZynArp.h\n\tMisc/ModMatrix.h\n')
           sub1('src/UI/CMakeLists.txt', '        UnifiedShell.cpp\n', '        UnifiedShell.cpp\n        ModMatrixPanel.h\n')
 
+          # ---- Controller.h & Controller.cpp (per-engine safe modulation offsets) ----
+          sub1('src/Params/Controller.h',
+               '        const AbsTime *time;\n',
+               '        // ZYNNM XT post-oscillator per-engine modulation offsets\n'
+               '        float mod_add_voice_cutoff[NUM_VOICES];\n'
+               '        float mod_add_voice_q[NUM_VOICES];\n'
+               '        float mod_sub_cutoff;\n'
+               '        float mod_sub_q;\n'
+               '        float mod_sub_bw;\n'
+               '        float mod_sub_pan;\n'
+               '        float mod_pad_cutoff;\n'
+               '        float mod_pad_q;\n'
+               '        float mod_pad_pan;\n\n'
+               '        const AbsTime *time;\n')
+          sub1('src/Params/Controller.cpp',
+               '    sustain.receive       = 1;\n',
+               '    sustain.receive       = 1;\n'
+               '    for(int i = 0; i < NUM_VOICES; ++i) {\n'
+               '        mod_add_voice_cutoff[i] = 0.0f;\n'
+               '        mod_add_voice_q[i]      = 1.0f;\n'
+               '    }\n'
+               '    mod_sub_cutoff = 0.0f;\n'
+               '    mod_sub_q      = 1.0f;\n'
+               '    mod_sub_bw     = 1.0f;\n'
+               '    mod_sub_pan    = 0.0f;\n'
+               '    mod_pad_cutoff = 0.0f;\n'
+               '    mod_pad_q      = 1.0f;\n'
+               '    mod_pad_pan    = 0.0f;\n')
+
+          # ---- ADnote.cpp (per-voice filter cutoff & resonance) ----
+          sub1('src/Synth/ADnote.cpp',
+               '            voiceFilter->update(ctl.filtercutoff.relfreq,\n                                ctl.filterq.relq);\n',
+               '            voiceFilter->update(ctl.filtercutoff.relfreq + ctl.mod_add_voice_cutoff[nvoice],\n'
+               '                                ctl.filterq.relq * ctl.mod_add_voice_q[nvoice]);\n')
+
+          # ---- SUBnote.cpp (cutoff, resonance, bandwidth, panning) ----
+          sub1('src/Synth/SUBnote.cpp',
+               '        envbw *= ctl.bandwidth.relbw; //bandwidth controller\n',
+               '        envbw *= ctl.bandwidth.relbw * ctl.mod_sub_bw; //bandwidth controller + mod\n')
+          sub1('src/Synth/SUBnote.cpp',
+               '    if(GlobalFilter)\n        GlobalFilter->update(ctl.filtercutoff.relfreq,\n                             ctl.filterq.relq);\n',
+               '    if(GlobalFilter)\n        GlobalFilter->update(ctl.filtercutoff.relfreq + ctl.mod_sub_cutoff,\n'
+               '                             ctl.filterq.relq * ctl.mod_sub_q);\n')
+          sub1('src/Synth/SUBnote.cpp',
+               '    if(ABOVE_AMPLITUDE_THRESHOLD(oldamplitude, newamplitude))\n'
+               '        for(int i = 0; i < synth.buffersize; ++i) {\n'
+               '            float tmpvol = INTERPOLATE_AMPLITUDE(oldamplitude,\n'
+               '                                                 newamplitude,\n'
+               '                                                 i,\n'
+               '                                                 synth.buffersize);\n'
+               '            outl[i] *= tmpvol * panning;\n'
+               '            outr[i] *= tmpvol * (1.0f - panning);\n'
+               '        }\n'
+               '    else\n'
+               '        for(int i = 0; i < synth.buffersize; ++i) {\n'
+               '            outl[i] *= newamplitude * panning;\n'
+               '            outr[i] *= newamplitude * (1.0f - panning);\n'
+               '        }\n',
+               '    float subpan = panning + ctl.mod_sub_pan;\n'
+               '    if(subpan < 0.0f) subpan = 0.0f;\n'
+               '    if(subpan > 1.0f) subpan = 1.0f;\n'
+               '    if(ABOVE_AMPLITUDE_THRESHOLD(oldamplitude, newamplitude))\n'
+               '        for(int i = 0; i < synth.buffersize; ++i) {\n'
+               '            float tmpvol = INTERPOLATE_AMPLITUDE(oldamplitude,\n'
+               '                                                 newamplitude,\n'
+               '                                                 i,\n'
+               '                                                 synth.buffersize);\n'
+               '            outl[i] *= tmpvol * subpan;\n'
+               '            outr[i] *= tmpvol * (1.0f - subpan);\n'
+               '        }\n'
+               '    else\n'
+               '        for(int i = 0; i < synth.buffersize; ++i) {\n'
+               '            outl[i] *= newamplitude * subpan;\n'
+               '            outr[i] *= newamplitude * (1.0f - subpan);\n'
+               '        }\n')
+
+          # ---- PADnote.cpp (cutoff, resonance, panning) ----
+          sub1('src/Synth/PADnote.cpp',
+               '    NoteGlobalPar.GlobalFilter->update(ctl.filtercutoff.relfreq,\n                                       ctl.filterq.relq);\n',
+               '    NoteGlobalPar.GlobalFilter->update(ctl.filtercutoff.relfreq + ctl.mod_pad_cutoff,\n'
+               '                                       ctl.filterq.relq * ctl.mod_pad_q);\n')
+          sub1('src/Synth/PADnote.cpp',
+               '            outl[i] *= tmpvol * NoteGlobalPar.Panning;\n'
+               '            outr[i] *= tmpvol * (1.0f - NoteGlobalPar.Panning);\n'
+               '        }\n'
+               '    else\n'
+               '        for(int i = 0; i < synth.buffersize; ++i) {\n'
+               '            outl[i] *= globalnewamplitude * NoteGlobalPar.Panning;\n'
+               '            outr[i] *= globalnewamplitude * (1.0f - NoteGlobalPar.Panning);\n'
+               '        }\n',
+               '            float padpan = NoteGlobalPar.Panning + ctl.mod_pad_pan;\n'
+               '            if(padpan < 0.0f) padpan = 0.0f;\n'
+               '            if(padpan > 1.0f) padpan = 1.0f;\n'
+               '            outl[i] *= tmpvol * padpan;\n'
+               '            outr[i] *= tmpvol * (1.0f - padpan);\n'
+               '        }\n'
+               '    else {\n'
+               '        float padpan = NoteGlobalPar.Panning + ctl.mod_pad_pan;\n'
+               '        if(padpan < 0.0f) padpan = 0.0f;\n'
+               '        if(padpan > 1.0f) padpan = 1.0f;\n'
+               '        for(int i = 0; i < synth.buffersize; ++i) {\n'
+               '            outl[i] *= globalnewamplitude * padpan;\n'
+               '            outr[i] *= globalnewamplitude * (1.0f - padpan);\n'
+               '        }\n'
+               '    }\n')
+
           # ---- Master.h ----
           H = 'src/Misc/Master.h'
           sub1(H, '#include "ZynArp.h"\n', '#include "ZynArp.h"\n#include "ModMatrix.h"\n')
           sub1(H, '        int    arpChannelApplied;\n',
                '        int    arpChannelApplied;\n\n'
-               '        // ---- ZYNNM XT Modulation Matrix (post-oscillator only) ----\n'
+               '        // ---- ZYNNM XT Modulation Matrix (post-oscillator & FX only) ----\n'
                '        ModMatrix modMatrix;\n'
+               '        bool   modPrevCutoffActive;\n'
+               '        bool   modPrevResActive;\n'
                '        void modTick(double seconds);\n')
 
           # ---- Master.cpp ----
@@ -8015,12 +8176,12 @@ jobs:
                           d.broadcast(d.loc, "i", M->modMatrix.rows[R].src); \
                       } \
                   }}, \
-              {"Pmod_row" #R "_dst::i", rProp(parameter) rLinear(0,6) rDefault(0) rDoc("Mod Matrix Target"), 0, \
+              {"Pmod_row" #R "_dst::i", rProp(parameter) rLinear(0,34) rDefault(0) rDoc("Mod Matrix Target"), 0, \
                   [](const char *m, RtData &d) { \
                       Master *M = (Master*)d.obj; \
                       if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->modMatrix.rows[R].dst); \
                       else if(rtosc_narguments(m)==1 && rtosc_type(m,0)=='i') { \
-                          M->modMatrix.rows[R].dst = limit<int>(rtosc_argument(m,0).i, 0, 6); \
+                          M->modMatrix.rows[R].dst = limit<int>(rtosc_argument(m,0).i, 0, 34); \
                           d.broadcast(d.loc, "i", M->modMatrix.rows[R].dst); \
                       } \
                   }}, \
@@ -8045,6 +8206,11 @@ jobs:
                '    ZYN_MOD_ROW_PORTS(0), ZYN_MOD_ROW_PORTS(1), ZYN_MOD_ROW_PORTS(2), ZYN_MOD_ROW_PORTS(3),\n'
                '    ZYN_MOD_ROW_PORTS(4), ZYN_MOD_ROW_PORTS(5), ZYN_MOD_ROW_PORTS(6), ZYN_MOD_ROW_PORTS(7),\n')
 
+          sub1(C, '    arpChannelApplied = 0;\n',
+               '    arpChannelApplied = 0;\n'
+               '    modPrevCutoffActive = false;\n'
+               '    modPrevResActive    = false;\n')
+
           sub1(C, 'void Master::noteOnRaw(char chan, char note, char velocity)\n{\n    if(velocity) {\n',
                'void Master::noteOnRaw(char chan, char note, char velocity)\n{\n    if(velocity) {\n        modMatrix.noteOn();\n')
           sub1(C, 'void Master::noteOffRaw(char chan, char note)\n{\n',
@@ -8057,6 +8223,16 @@ jobs:
                '    modTick((double)synth.buffersize / (double)synth.samplerate);\n')
 
           mod_tick_impl = r'''
+          static void zyn_mod_fx_param(EffectMgr *e, int effType, int npar, float modVal)
+          {
+              if(!e || e->geteffect() != effType)
+                  return;
+              int v = 64 + (int)(modVal * 63.0f);
+              if(v < 0) v = 0;
+              if(v > 127) v = 127;
+              e->seteffectparrt(npar, (unsigned char)v);
+          }
+
           void Master::modTick(double seconds)
           {
               const double bpm = (arpHostBpm > 1.0) ? arpHostBpm : (double)Parp_bpm;
@@ -8067,24 +8243,80 @@ jobs:
               const float modUnison = modMatrix.targetMod(ModMatrix::kDstUnisonDetune);
               const float modFx     = modMatrix.targetMod(ModMatrix::kDstFxMixDrive);
 
+              const float modSubCut = modMatrix.targetMod(ModMatrix::kDstSubCutoff);
+              const float modSubRes = modMatrix.targetMod(ModMatrix::kDstSubRes);
+              const float modSubBw  = modMatrix.targetMod(ModMatrix::kDstSubBandwidth);
+              const float modSubPan = modMatrix.targetMod(ModMatrix::kDstSubPan);
+
+              const float modPadCut = modMatrix.targetMod(ModMatrix::kDstPadCutoff);
+              const float modPadRes = modMatrix.targetMod(ModMatrix::kDstPadRes);
+              const float modPadPan = modMatrix.targetMod(ModMatrix::kDstPadPan);
+
+              const float modDistDrive = modMatrix.targetMod(ModMatrix::kDstDistDrive);
+              const float modDistLevel = modMatrix.targetMod(ModMatrix::kDstDistLevel);
+              const float modEchoPan   = modMatrix.targetMod(ModMatrix::kDstEchoPan);
+              const float modRevPan    = modMatrix.targetMod(ModMatrix::kDstReverbPan);
+              const float modChoPan    = modMatrix.targetMod(ModMatrix::kDstChorusPan);
+
+              const bool cutoffActive = (modCutoff != 0.0f);
+              const bool resActive    = (modRes    != 0.0f);
+
               for(int npart = 0; npart < NUM_MIDI_PARTS; ++npart) {
                   if(!part[npart]->Penabled)
                       continue;
 
-                  // 1. Filter Cutoff (safe post-oscillator controller)
-                  const float baseCutoff = (part[npart]->ctl.filtercutoff.data - 64.0f)
-                                         * part[npart]->ctl.filtercutoff.depth / 4096.0f * 3.321928f;
-                  part[npart]->ctl.filtercutoff.relfreq = baseCutoff + modCutoff * 4.0f;
+                  // 1. Global Filter Cutoff (bugfix: only override ctl when actively modulated or returning to 0)
+                  if(cutoffActive || modPrevCutoffActive) {
+                      const float baseCutoff = (part[npart]->ctl.filtercutoff.data - 64.0f)
+                                             * part[npart]->ctl.filtercutoff.depth / 4096.0f * 3.321928f;
+                      float c = baseCutoff + modCutoff * 4.0f;
+                      if(c < -6.0f) c = -6.0f;
+                      if(c >  6.0f) c =  6.0f;
+                      part[npart]->ctl.filtercutoff.relfreq = c;
+                  }
 
-                  // 2. Resonance / Filter Q (safe post-oscillator controller)
-                  const float baseQ = powf(30.0f, (part[npart]->ctl.filterq.data - 64.0f) / 64.0f
-                                                  * (part[npart]->ctl.filterq.depth / 64.0f));
-                  float q = baseQ * powf(8.0f, modRes);
-                  if(q < 0.1f) q = 0.1f;
-                  if(q > 16.0f) q = 16.0f;
-                  part[npart]->ctl.filterq.relq = q;
+                  // 2. Global Resonance / Filter Q (bugfix: only override ctl when actively modulated or returning to 0)
+                  if(resActive || modPrevResActive) {
+                      const float baseQ = powf(30.0f, (part[npart]->ctl.filterq.data - 64.0f) / 64.0f
+                                                      * (part[npart]->ctl.filterq.depth / 64.0f));
+                      float q = baseQ * powf(8.0f, modRes);
+                      if(q < 0.1f) q = 0.1f;
+                      if(q > 16.0f) q = 16.0f;
+                      part[npart]->ctl.filterq.relq = q;
+                  }
 
-                  // 3. Unison Detune (post-oscillator unison spread only, never OscilGen/base pitch)
+                  // 3. ADD Synth Voices 1..8 Filter Cutoff & Resonance
+                  for(int v = 0; v < NUM_VOICES; ++v) {
+                      const float vc = modMatrix.targetMod(ModMatrix::kDstAddV1Cutoff + v);
+                      const float vr = modMatrix.targetMod(ModMatrix::kDstAddV1Res + v);
+                      part[npart]->ctl.mod_add_voice_cutoff[v] = vc * 4.0f;
+                      float rq = powf(8.0f, vr);
+                      if(rq < 0.1f) rq = 0.1f;
+                      if(rq > 16.0f) rq = 16.0f;
+                      part[npart]->ctl.mod_add_voice_q[v] = rq;
+                  }
+
+                  // 4. SUB Synth: Filter Cutoff, Resonance, Bandwidth, Panning
+                  part[npart]->ctl.mod_sub_cutoff = modSubCut * 4.0f;
+                  float sq = powf(8.0f, modSubRes);
+                  if(sq < 0.1f) sq = 0.1f;
+                  if(sq > 16.0f) sq = 16.0f;
+                  part[npart]->ctl.mod_sub_q = sq;
+                  float sbw = powf(4.0f, modSubBw);
+                  if(sbw < 0.1f) sbw = 0.1f;
+                  if(sbw > 8.0f) sbw = 8.0f;
+                  part[npart]->ctl.mod_sub_bw  = sbw;
+                  part[npart]->ctl.mod_sub_pan = modSubPan * 0.5f;
+
+                  // 5. PAD Synth: Filter Cutoff, Resonance, Panning
+                  part[npart]->ctl.mod_pad_cutoff = modPadCut * 4.0f;
+                  float pq = powf(8.0f, modPadRes);
+                  if(pq < 0.1f) pq = 0.1f;
+                  if(pq > 16.0f) pq = 16.0f;
+                  part[npart]->ctl.mod_pad_q   = pq;
+                  part[npart]->ctl.mod_pad_pan = modPadPan * 0.5f;
+
+                  // 6. Unison Detune (post-oscillator unison spread only)
                   if(modUnison != 0.0f && part[npart]->kit[0].adpars) {
                       int delta = (int)(modUnison * 32.0f);
                       for(int v = 0; v < NUM_VOICES; ++v) {
@@ -8098,14 +8330,38 @@ jobs:
                       }
                   }
 
-                  // 4. FX Mix/Drive (realtime parameter 0 on active part insert effect)
-                  if(modFx != 0.0f && part[npart]->partefx[0] && part[npart]->partefx[0]->geteffect() != 0) {
-                      int val = 64 + (int)(modFx * 63.0f);
-                      if(val < 0) val = 0;
-                      if(val > 127) val = 127;
-                      part[npart]->partefx[0]->seteffectparrt(0, (unsigned char)val);
+                  // 7. Part Insert Effects (Mix/Drive + Distortion/Echo/Reverb/Chorus)
+                  if(modFx != 0.0f && part[npart]->partefx[0] && part[npart]->partefx[0]->geteffect() != 0)
+                      zyn_mod_fx_param(part[npart]->partefx[0], part[npart]->partefx[0]->geteffect(), 0, modFx);
+
+                  for(int e = 0; e < NUM_PART_EFX; ++e) {
+                      EffectMgr *em = part[npart]->partefx[e];
+                      if(modDistDrive != 0.0f) zyn_mod_fx_param(em, 6, 3, modDistDrive);
+                      if(modDistLevel != 0.0f) zyn_mod_fx_param(em, 6, 4, modDistLevel);
+                      if(modEchoPan   != 0.0f) zyn_mod_fx_param(em, 2, 1, modEchoPan);
+                      if(modRevPan    != 0.0f) zyn_mod_fx_param(em, 1, 1, modRevPan);
+                      if(modChoPan    != 0.0f) zyn_mod_fx_param(em, 3, 1, modChoPan);
                   }
               }
+
+              // 8. Insertion & System Effects (Distortion Drive/Level, Echo/Reverb/Chorus Pan)
+              for(int e = 0; e < NUM_INS_EFX; ++e) {
+                  if(modDistDrive != 0.0f) zyn_mod_fx_param(insefx[e], 6, 3, modDistDrive);
+                  if(modDistLevel != 0.0f) zyn_mod_fx_param(insefx[e], 6, 4, modDistLevel);
+                  if(modEchoPan   != 0.0f) zyn_mod_fx_param(insefx[e], 2, 1, modEchoPan);
+                  if(modRevPan    != 0.0f) zyn_mod_fx_param(insefx[e], 1, 1, modRevPan);
+                  if(modChoPan    != 0.0f) zyn_mod_fx_param(insefx[e], 3, 1, modChoPan);
+              }
+              for(int e = 0; e < NUM_SYS_EFX; ++e) {
+                  if(modDistDrive != 0.0f) zyn_mod_fx_param(sysefx[e], 6, 3, modDistDrive);
+                  if(modDistLevel != 0.0f) zyn_mod_fx_param(sysefx[e], 6, 4, modDistLevel);
+                  if(modEchoPan   != 0.0f) zyn_mod_fx_param(sysefx[e], 2, 1, modEchoPan);
+                  if(modRevPan    != 0.0f) zyn_mod_fx_param(sysefx[e], 1, 1, modRevPan);
+                  if(modChoPan    != 0.0f) zyn_mod_fx_param(sysefx[e], 3, 1, modChoPan);
+              }
+
+              modPrevCutoffActive = cutoffActive;
+              modPrevResActive    = resActive;
           }
           '''
 
@@ -8156,7 +8412,7 @@ jobs:
                '    for(int r = 0; r < ModMatrix::kNumRows; ++r) {\n'
                '        char kn[32];\n'
                '        snprintf(kn, sizeof(kn), "mod_r%d_src", r); modMatrix.rows[r].src = xml.getpar(kn, modMatrix.rows[r].src, 0, 8);\n'
-               '        snprintf(kn, sizeof(kn), "mod_r%d_dst", r); modMatrix.rows[r].dst = xml.getpar(kn, modMatrix.rows[r].dst, 0, 6);\n'
+               '        snprintf(kn, sizeof(kn), "mod_r%d_dst", r); modMatrix.rows[r].dst = xml.getpar(kn, modMatrix.rows[r].dst, 0, 34);\n'
                '        snprintf(kn, sizeof(kn), "mod_r%d_amt", r); modMatrix.rows[r].amount = xml.getpar(kn, modMatrix.rows[r].amount, 0, 127);\n'
                '    }\n')
 
@@ -8205,7 +8461,247 @@ jobs:
               // SEQUENCE page: sub tabs on top (ARPEGGIATOR for now), the panel of the chosen sub tab below
           ''')
 
-          print('stage 38 patches applied')
+          print('stage 38-39 patches applied')
+          PYEOF
+      - name: "Stage 40 (knob.png style dials + thinner neon-green sliders in ADD/SUB/PAD Synth)"
+        run: |
+          cd zynaddsubfx-3.0.3
+          python3 - <<'PYEOF'
+          def rd(p):
+              return open(p).read()
+          def wr(p, s):
+              open(p, 'w').write(s)
+          def sub1(path, old, new, n=1):
+              s = rd(path)
+              c = s.count(old)
+              assert c == n, (path, old[:80], c)
+              wr(path, s.replace(old, new))
+
+          # ---------------------------------------------------------------- 1. Knobs: knob.png style (WidgetPDial + ModernKnob)
+          # Light-grey outer track ring, bright green value arc, dark charcoal body, dark pointer notch
+          new_widget_pdial_draw = r'''void WidgetPDial::draw()
+          {
+          #ifdef NTK_GUI
+              box( FL_NO_BOX );
+              Fl_Dial::draw();
+              return;
+          #else
+              const int cx = x(), cy = y(), sx = w(), sy = h();
+              const double range = maximum() - minimum();
+              double val = (range != 0.0) ? (value() - minimum()) / range : 0.0;
+              if(val < 0.0) val = 0.0;
+              if(val > 1.0) val = 1.0;
+              const int rad = (sx > sy ? sy : sx) & ~1;
+              if(rad < 6)
+                  return;
+
+              const double startA = 225.0, sweep = 270.0;
+              const double ang = startA - sweep * val;
+              int lw = rad / 9;
+              if(lw < 2) lw = 2;
+              const int arcInset = lw / 2 + 1;
+
+              // Outer light-grey track + bright green value arc (knob.png style)
+              const int ax = cx + arcInset, ay = cy + arcInset, ad = rad - 2 * arcInset;
+              fl_line_style(FL_SOLID, lw, 0);
+              pdialcolor(192, 198, 204);
+              fl_arc(ax, ay, ad, ad, startA - sweep, startA);
+              if(val > 0.0) {
+                  pdialcolor(68, 210, 24);
+                  fl_arc(ax, ay, ad, ad, ang, startA);
+              }
+              fl_line_style(0);
+
+              // Charcoal knob body inside the arc ring
+              const int bInset = lw + 2;
+              const int bd = rad - 2 * bInset;
+              if(bd > 4) {
+                  pdialcolor(28, 30, 34);
+                  fl_pie(cx + bInset - 1, cy + bInset - 1, bd + 2, bd + 2, 0, 360);
+                  pdialcolor(66, 70, 74);
+                  fl_pie(cx + bInset, cy + bInset, bd, bd, 0, 360);
+                  if(bd > 10) {
+                      pdialcolor(56, 60, 64);
+                      fl_pie(cx + bInset + 2, cy + bInset + 2, bd - 4, bd - 4, 0, 360);
+                  }
+              }
+
+              // Dark pointer notch
+              const double rr = rad / 2.0;
+              const double radA = ang * 3.14159265358979323846 / 180.0;
+              const double dx = cos(radA), dy = -sin(radA);
+              const double r0 = rr * 0.35, r1 = rr * 0.72;
+              fl_line_style(FL_SOLID, rad > 24 ? 2 : 1, 0);
+              pdialcolor(16, 20, 24);
+              fl_line(cx + (int)(rr + dx * r0 + 0.5), cy + (int)(rr + dy * r0 + 0.5),
+                      cx + (int)(rr + dx * r1 + 0.5), cy + (int)(rr + dy * r1 + 0.5));
+              fl_line_style(0);
+          #endif
+          }
+          '''
+
+          wp = 'src/UI/WidgetPDial.cpp'
+          ws = rd(wp)
+          a = ws.index('void WidgetPDial::draw()')
+          b = ws.index('void WidgetPDial::pdialcolor(')
+          wr(wp, ws[:a] + new_widget_pdial_draw + ws[b:])
+
+          mk = 'src/UI/ModernKnob.cpp'
+          wr(mk, r'''// ModernKnob.cpp - knob.png style flat rotary knob
+          #include <cmath>
+          #include <FL/Fl.H>
+          #include <FL/fl_draw.H>
+          #include "ModernKnob.h"
+
+          ModernKnob::ModernKnob(int x, int y, int w, int h, const char *label)
+              : Fl_Osc_Dial(x, y, w, h, label)
+          {
+          }
+
+          void ModernKnob::draw()
+          {
+              const int cx  = x(), cy = y();
+              const int rad = (w() > h() ? h() : w()) & ~1;
+              if (rad < 6)
+                  return;
+
+              const double range = maximum() - minimum();
+              double f = (range != 0.0) ? (value() - minimum()) / range : 0.0;
+              if (f < 0.0) f = 0.0;
+              if (f > 1.0) f = 1.0;
+
+              const double startA = 225.0, sweep = 270.0;
+              const double ang    = startA - sweep * f;
+
+              int lw = rad / 9;
+              if (lw < 2) lw = 2;
+              const int arcInset = lw / 2 + 1;
+
+              const int ax = cx + arcInset, ay = cy + arcInset, ad = rad - 2 * arcInset;
+              fl_line_style(FL_SOLID, lw, 0);
+              pdialcolor(192, 198, 204);
+              fl_arc(ax, ay, ad, ad, startA - sweep, startA);
+              if (f > 0.0) {
+                  pdialcolor(68, 210, 24);
+                  fl_arc(ax, ay, ad, ad, ang, startA);
+              }
+              fl_line_style(0);
+
+              const int bInset = lw + 2;
+              const int bd = rad - 2 * bInset;
+              if (bd > 4) {
+                  pdialcolor(28, 30, 34);
+                  fl_pie(cx + bInset - 1, cy + bInset - 1, bd + 2, bd + 2, 0, 360);
+                  pdialcolor(66, 70, 74);
+                  fl_pie(cx + bInset, cy + bInset, bd, bd, 0, 360);
+                  if (bd > 10) {
+                      pdialcolor(56, 60, 64);
+                      fl_pie(cx + bInset + 2, cy + bInset + 2, bd - 4, bd - 4, 0, 360);
+                  }
+              }
+
+              const double rr   = rad / 2.0;
+              const double rad_ = ang * 3.14159265358979323846 / 180.0;
+              const double dx   = std::cos(rad_), dy = -std::sin(rad_);
+              const double r0   = rr * 0.35, r1 = rr * 0.72;
+              fl_line_style(FL_SOLID, rad > 24 ? 2 : 1, 0);
+              pdialcolor(16, 20, 24);
+              fl_line((int)(cx + rr + dx * r0 + 0.5), (int)(cy + rr + dy * r0 + 0.5),
+                      (int)(cx + rr + dx * r1 + 0.5), (int)(cy + rr + dy * r1 + 0.5));
+              fl_line_style(0);
+          }
+          ''')
+
+          # ---------------------------------------------------------------- 2. Sliders in ADD, SUB, PAD Synth (thinner neon-green bar style)
+          sub1('src/UI/Fl_Osc_Slider.H',
+               '        int handle(int ev);\n',
+               '        int handle(int ev);\n'
+               '        void draw(int X, int Y, int W, int H);\n'
+               '        void draw() override;\n')
+
+          sub1('src/UI/Fl_Osc_Slider.cpp',
+               '#include <cmath>\n',
+               '#include <cmath>\n#include <FL/fl_draw.H>\n')
+
+          slider_draw_impl = r'''
+          void Fl_Osc_Slider::draw(int X, int Y, int W, int H)
+          {
+              if(W <= 2 || H <= 2)
+                  return;
+
+              // Dark navy background + thin border (matching harmonic bar style)
+              fl_color(fl_rgb_color(12, 18, 26));
+              fl_rectf(X, Y, W, H);
+              fl_color(fl_rgb_color(28, 40, 54));
+              fl_rect(X, Y, W, H);
+
+              const double lo = minimum(), hi = maximum();
+              double t = (hi != lo) ? (value() - lo) / (hi - lo) : 0.0;
+              if(t < 0.0) t = 0.0;
+              if(t > 1.0) t = 1.0;
+
+              if(horizontal()) {
+                  // Thinner horizontal bar inset vertically
+                  const int padY = (H >= 12) ? 3 : ((H >= 8) ? 2 : 1);
+                  const int barH = H - 2 * padY;
+                  const int barY = Y + padY;
+                  const int midX = X + W / 2;
+                  fl_color(fl_rgb_color(36, 52, 64));
+                  fl_line(midX, Y + 1, midX, Y + H - 2);
+
+                  const int fillW = (int)((W - 2) * t + 0.5);
+                  if(fillW > 0) {
+                      fl_color(fl_rgb_color(0, 205, 105));
+                      fl_rectf(X + 1, barY, fillW, barH > 1 ? barH : 1);
+                      fl_color(fl_rgb_color(180, 255, 220));
+                      int capX = X + fillW;
+                      if(capX > X + W - 2) capX = X + W - 2;
+                      fl_rectf(capX, barY, 2, barH > 1 ? barH : 1);
+                  }
+              } else {
+                  // Thinner vertical bar inset horizontally
+                  const int padX = (W >= 10) ? 3 : ((W >= 6) ? 2 : 1);
+                  const int barW = W - 2 * padX;
+                  const int barX = X + padX;
+                  const int midY = Y + H / 2;
+                  fl_color(fl_rgb_color(36, 52, 64));
+                  fl_line(X + 1, midY, X + W - 2, midY);
+
+                  const int fillH = (int)((H - 2) * t + 0.5);
+                  if(fillH > 0) {
+                      fl_color(fl_rgb_color(0, 205, 105));
+                      if(lo > hi) {
+                          // Upward-filling (e.g. SUBSlider mag/bw, minimum=127, maximum=0)
+                          const int topY = Y + H - 1 - fillH;
+                          fl_rectf(barX, topY, barW > 1 ? barW : 1, fillH);
+                          fl_color(fl_rgb_color(180, 255, 220));
+                          fl_rectf(barX, topY, barW > 1 ? barW : 1, 2);
+                      } else {
+                          fl_rectf(barX, Y + 1, barW > 1 ? barW : 1, fillH);
+                          fl_color(fl_rgb_color(180, 255, 220));
+                          int capY = Y + fillH - 1;
+                          if(capY < Y + 1) capY = Y + 1;
+                          fl_rectf(barX, capY, barW > 1 ? barW : 1, 2);
+                      }
+                  }
+              }
+          }
+
+          void Fl_Osc_Slider::draw()
+          {
+              draw(x(), y(), w(), h());
+          }
+          '''
+
+          with open('src/UI/Fl_Osc_Slider.cpp', 'a') as f:
+              f.write(slider_draw_impl)
+
+          # Make ModStepBar in ModMatrixPanel.h slightly thinner as well for visual consistency
+          sub1('src/UI/ModMatrixPanel.h',
+               '        const int bx = x() + 1;\n        const int bw = w() - 2;\n',
+               '        const int bx = x() + 2;\n        const int bw = w() - 4;\n')
+
+          print('stage 40 UI knobs and sliders applied')
           PYEOF
       - name: Configure
         run: |
@@ -8358,7 +8854,7 @@ jobs:
               fi
             done
           done
-          echo "ZYNNM XT build: stage 38 (Modulation Matrix + 4x16-step LFOs in PANEL tab; arpeggiator + SEQUENCE tab)" > out/BUILD-INFO.txt
+          echo "ZYNNM XT build: stage 39 (Modulation Matrix + ADD/SUB/PAD/FX post-oscillator targets in PANEL tab)" > out/BUILD-INFO.txt
           mv out/zynaddsubfx.exe "out/ZYNNM XT.exe"
           if [ -f out/vst/ZynAddSubFX.dll ]; then mv out/vst/ZynAddSubFX.dll "out/vst/ZYNNM XT.dll"; fi
           if [ -f out/vst/zynaddsubfx-ext-gui.exe ]; then mv out/vst/zynaddsubfx-ext-gui.exe out/vst/ZYNNM-XT-editor.exe; fi
