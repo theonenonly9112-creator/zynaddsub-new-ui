@@ -1,4 +1,4 @@
-name: Build Windows 32-bit (stage 40, knob.png style dials + thin neon-green sliders in ADD/SUB/PAD)
+name: Build Windows 32-bit (stage 41, Filter OSC sync + SubSynth Enabled fix + Oscilloscope redraw + ModernKnob tooltip readout)
 # stage 36 — adds the SEQUENCE tab with an ARPEGGIATOR sub tab (Enable, step length, direction, octaves, MIDI channel, tempo). Header only (ArpPanel.h), no new .cpp.
 # stage 35 — adds the ZynArp arpeggiator to the engine (ZynArp.h must be in the repository, next to the .tar.bz2): every MIDI input
 # goes through Master::noteOn/noteOff, the clock ticks in Master::AudioOut, the VST takes the tempo of the host (default 120).
@@ -8703,6 +8703,346 @@ jobs:
                '        const int bx = x() + 2;\n        const int bw = w() - 4;\n')
 
           print('stage 40 UI knobs and sliders applied')
+          PYEOF
+      - name: "Stage 41 (Fix Filter OSC sync, SubSynth Enabled vanish, Oscilloscope redraw, ModernKnob + TipWin readout)"
+        run: |
+          cd zynaddsubfx-3.0.3
+          python3 - <<'PYEOF'
+          def rd(p):
+              return open(p).read()
+          def wr(p, s):
+              open(p, 'w').write(s)
+          def sub1(path, old, new, n=1):
+              s = rd(path)
+              c = s.count(old)
+              assert c == n, (path, old[:80], c)
+              wr(path, s.replace(old, new))
+
+          # ---------------------------------------------------------------- 1. Fix Filter Section OSC Sync
+          # Ensure FilterUI::refresh() explicitly requests all filter dial values from the engine
+          sub1('src/UI/FilterUI.fl',
+               'filterparamswindow->redraw();} {}',
+               'cfreqdial->update();\nqdial->update();\nfreqtrdial->update();\nvsnsadial->update();\nvsnsdial->update();\ngaindial->update();\nfilterparamswindow->redraw();} {}')
+
+          # In UnifiedShell.cpp, force OSC damage("/") whenever switching engine tabs or embedding an engine
+          U = 'src/UI/UnifiedShell.cpp'
+          sub1(U,
+               '    compact_env_place((slot == 2) ? 2 : (slot == 3) ? 3 : 0);\n    g_engine->redraw();\n',
+               '    compact_env_place((slot == 2) ? 2 : (slot == 3) ? 3 : 0);\n    g_engine->redraw();\n'
+               '    if(g_ui && g_ui->osc)\n        g_ui->osc->damage("/");\n')
+          sub1(U,
+               '    g_engine->redraw();\n    show_page(0);\n',
+               '    g_engine->redraw();\n    show_page(0);\n'
+               '    if(g_ui && g_ui->osc)\n        g_ui->osc->damage("/");\n')
+
+          # ---------------------------------------------------------------- 2. Fix SubSynth 'Enabled' Checkbox Vanishing
+          # Redraw parent group + checkbox on toggle so the underlying Envelope group never paints over it
+          sub1('src/UI/SUBnoteUI.fl',
+               '          callback {if (o->value()==0) freqenvelopegroup->deactivate();\n              else freqenvelopegroup->activate();\no->show();\nfreqsettingsui->redraw();}',
+               '          callback {if (o->value()==0) freqenvelopegroup->deactivate();\n              else freqenvelopegroup->activate();\nif (o->parent()) o->parent()->redraw();\no->show();\no->damage(FL_DAMAGE_ALL);\no->redraw();}')
+          sub1('src/UI/SUBnoteUI.fl',
+               '          callback {if (o->value()==0) bandwidthenvelopegroup->deactivate();\n    else bandwidthenvelopegroup->activate();\no->show();\nbandwidthsettingsui->redraw();}',
+               '          callback {if (o->value()==0) bandwidthenvelopegroup->deactivate();\n    else bandwidthenvelopegroup->activate();\nif (o->parent()) o->parent()->redraw();\no->show();\no->damage(FL_DAMAGE_ALL);\no->redraw();}')
+
+          # ---------------------------------------------------------------- 3. Fix Disappearing Oscillator Waveform (Fl_Oscilloscope.h)
+          sub1('src/UI/Fl_Oscilloscope.h',
+               '            if (damage()!=1) {\n                fl_color(bkgnd);\n                fl_rectf(ox,oy,lx,ly);\n            }\n',
+               '            fl_color(bkgnd);\n            fl_rectf(ox,oy,lx,ly);\n')
+          sub1('src/UI/Fl_Oscilloscope.h',
+               '            fl_color( fl_color_add_alpha( fl_color(), 127 ) );\n',
+               '            if(this->active_r()) fl_color(fl_rgb_color(0, 230, 120));\n')
+          sub1('src/UI/Fl_Oscilloscope.h',
+               '            memset(smps, 0, oscilsize*sizeof(float));\n        }\n',
+               '            memset(smps, 0, oscilsize*sizeof(float));\n            if(osc && !ext.empty()) oscWrite(ext);\n        }\n')
+
+          # ---------------------------------------------------------------- 4. ModernKnob & WidgetPDial Redesign + Value Readout Tooltip
+          wr('src/UI/TipWin.h', r'''#ifndef TIPWIN_H
+          #define TIPWIN_H
+          #include <string>
+          #include <FL/Fl_Menu_Window.H>
+          #include <FL/Fl_Tooltip.H>
+          using namespace std;
+
+          class TipWin : public Fl_Menu_Window
+          {
+          public:
+              TipWin();
+              void draw();
+              void showValue(float f);
+              void showFormatted(const char *s);
+              void setText(const char *c);
+              void showText();
+              void set_rounding(unsigned int digits = 0);
+          private:
+              void redraw();
+              const char *getStr() const;
+              string tip;
+              string text;
+              bool   textmode;
+              char   format[6];
+          };
+          #endif
+          ''')
+
+          wr('src/UI/TipWin.cpp', r'''#include <cstdio>
+          #include <cmath>
+          #include <cstring>
+          #include <FL/Fl_Tooltip.H>
+          #include <FL/fl_draw.H>
+          #include "TipWin.h"
+
+          TipWin::TipWin(void) : Fl_Menu_Window(1, 1), textmode(false)
+          {
+              strcpy(format, "%0.2f");
+              set_override();
+              end();
+          }
+
+          void TipWin::set_rounding(unsigned int digits)
+          {
+              format[3] = "0123456789"[digits < 9 ? digits : 9];
+          }
+
+          void TipWin::draw()
+          {
+              fl_color(fl_rgb_color(16, 22, 30));
+              fl_rectf(0, 0, w(), h());
+              fl_color(fl_rgb_color(0, 200, 110));
+              fl_rect(0, 0, w(), h());
+              fl_color(fl_rgb_color(220, 250, 235));
+              fl_font(FL_HELVETICA_BOLD, 11);
+              fl_draw(getStr(), 5, 2, w() - 10, h() - 4,
+                      Fl_Align(FL_ALIGN_CENTER | FL_ALIGN_INSIDE));
+          }
+
+          void TipWin::showValue(float f)
+          {
+              char tmp[32];
+              snprintf(tmp, sizeof(tmp), format, f);
+              tip = tmp;
+              textmode = false;
+              redraw();
+              show();
+          }
+
+          void TipWin::showFormatted(const char *s)
+          {
+              tip = s ? s : "";
+              textmode = false;
+              redraw();
+              show();
+          }
+
+          void TipWin::setText(const char *c)
+          {
+              text     = c ? c : "";
+              textmode = true;
+              redraw();
+          }
+
+          void TipWin::showText()
+          {
+              if(!text.empty()) {
+                  textmode = true;
+                  redraw();
+                  show();
+              }
+          }
+
+          void TipWin::redraw()
+          {
+              fl_font(FL_HELVETICA_BOLD, 11);
+              int W = 0, H = 0;
+              fl_measure(getStr(), W, H, 0);
+              W += 12;
+              H += 6;
+              if(W < 28) W = 28;
+              if(H < 18) H = 18;
+              size(W, H);
+              Fl_Menu_Window::redraw();
+          }
+
+          const char *TipWin::getStr() const
+          {
+              return (textmode ? text : tip).c_str();
+          }
+          ''')
+
+          # Add showFormattedValue helper to WidgetPDial and show readout on FL_ENTER, FL_PUSH, FL_DRAG, FL_MOUSEWHEEL
+          sub1('src/UI/WidgetPDial.h',
+               '        void getPos();\n',
+               '        void getPos();\n        void showReadout();\n')
+
+          sub1('src/UI/WidgetPDial.cpp',
+               '#include <cmath>\n',
+               '#include <cmath>\n#include <cstdio>\n#include <cstring>\n#include "Fl_Osc_Widget.H"\n')
+
+          sub1('src/UI/WidgetPDial.cpp',
+               '        case FL_PUSH:\n',
+               '        case FL_PUSH:\n            getPos();\n            showReadout();\n')
+          sub1('src/UI/WidgetPDial.cpp',
+               '            tipwin->showValue(transform(value()));\n',
+               '            showReadout();\n')
+          sub1('src/UI/WidgetPDial.cpp',
+               '            tipwin->showValue(transform(value()));\n',
+               '            showReadout();\n')
+          sub1('src/UI/WidgetPDial.cpp',
+               '        case FL_ENTER:\n            getPos();\n            tipwin->showText();\n            return 1;\n',
+               '        case FL_ENTER:\n            getPos();\n            showReadout();\n            return 1;\n')
+
+          # Rewrite WidgetPDial::draw() + ModernKnob::draw() as clean flat dark circle + bright green arc
+          clean_dial_draw = r'''void WidgetPDial::draw()
+          {
+          #ifdef NTK_GUI
+              box( FL_NO_BOX );
+              Fl_Dial::draw();
+              return;
+          #else
+              const int cx = x(), cy = y(), sx = w(), sy = h();
+              const double range = maximum() - minimum();
+              double val = (range != 0.0) ? (value() - minimum()) / range : 0.0;
+              if(val < 0.0) val = 0.0;
+              if(val > 1.0) val = 1.0;
+              const int rad = (sx > sy ? sy : sx) & ~1;
+              if(rad < 6)
+                  return;
+
+              const double startA = 225.0, sweep = 270.0;
+              const double ang = startA - sweep * val;
+              int lw = rad / 10;
+              if(lw < 2) lw = 2;
+              const int arcInset = lw / 2 + 1;
+
+              // Flat dark circle body
+              pdialcolor(14, 18, 24);
+              fl_pie(cx, cy, rad, rad, 0, 360);
+              pdialcolor(28, 34, 42);
+              fl_pie(cx + 1, cy + 1, rad - 2, rad - 2, 0, 360);
+
+              // Background arc track + bright neon-green value arc
+              const int ax = cx + arcInset, ay = cy + arcInset, ad = rad - 2 * arcInset;
+              fl_line_style(FL_SOLID, lw, 0);
+              pdialcolor(46, 56, 68);
+              fl_arc(ax, ay, ad, ad, startA - sweep, startA);
+              if(val > 0.0) {
+                  pdialcolor(0, 225, 115);
+                  fl_arc(ax, ay, ad, ad, ang, startA);
+              }
+              fl_line_style(0);
+
+              // Crisp pointer line
+              const double rr = rad / 2.0;
+              const double radA = ang * 3.14159265358979323846 / 180.0;
+              const double dx = cos(radA), dy = -sin(radA);
+              const double r0 = rr * 0.25, r1 = rr * 0.68;
+              fl_line_style(FL_SOLID, rad > 24 ? 2 : 1, 0);
+              pdialcolor(225, 250, 238);
+              fl_line(cx + (int)(rr + dx * r0 + 0.5), cy + (int)(rr + dy * r0 + 0.5),
+                      cx + (int)(rr + dx * r1 + 0.5), cy + (int)(rr + dy * r1 + 0.5));
+              fl_line_style(0);
+          #endif
+          }
+          '''
+          wp = 'src/UI/WidgetPDial.cpp'
+          ws = rd(wp)
+          a = ws.index('void WidgetPDial::draw()')
+          b = ws.index('void WidgetPDial::pdialcolor(')
+          ws = ws[:a] + clean_dial_draw + ws[b:]
+          ws += r'''
+          void WidgetPDial::showReadout()
+          {
+              char buf[64];
+              const double v = value();
+              const char *lbl = label() ? label() : "";
+              Fl_Osc_Widget *ow = dynamic_cast<Fl_Osc_Widget*>(this);
+              const char *ext = ow ? ow->ext.c_str() : "";
+
+              if(strstr(ext, "Pfreq") || strstr(lbl, "C.Freq") || strstr(lbl, "C.freq")) {
+                  double f = (v / 64.0 - 1.0) * 5.0;
+                  double hz = pow(2.0, f + 9.96578428);
+                  if(hz >= 1000.0) snprintf(buf, sizeof(buf), "%.2f kHz", hz / 1000.0);
+                  else             snprintf(buf, sizeof(buf), "%.0f Hz", hz);
+                  tipwin->showFormatted(buf);
+              } else if(strstr(ext, "Pvolume") || strstr(ext, "Pgain") || strstr(lbl, "gain")) {
+                  double db = (v - 96.0) / 96.0 * 40.0;
+                  snprintf(buf, sizeof(buf), "%.1f dB", db);
+                  tipwin->showFormatted(buf);
+              } else if(strstr(ext, ".dt") || strstr(lbl, ".dt") || strstr(lbl, "Delay")) {
+                  double ms = (pow(2.0, v / 127.0 * 12.0) - 1.0) * 0.5;
+                  if(ms >= 1000.0) snprintf(buf, sizeof(buf), "%.2f s", ms / 1000.0);
+                  else             snprintf(buf, sizeof(buf), "%.0f ms", ms);
+                  tipwin->showFormatted(buf);
+              } else if(strstr(ext, "Pan") || strstr(lbl, "Pan")) {
+                  int p = (int)(v + 0.5) - 64;
+                  if(p == 0)     snprintf(buf, sizeof(buf), "C");
+                  else if(p < 0) snprintf(buf, sizeof(buf), "L%d", -p);
+                  else           snprintf(buf, sizeof(buf), "R%d", p);
+                  tipwin->showFormatted(buf);
+              } else {
+                  tipwin->showValue(transform((float)v));
+              }
+          }
+          '''
+          wr(wp, ws)
+
+          wr('src/UI/ModernKnob.cpp', r'''// ModernKnob.cpp - clean flat dark circle + bright green arc
+          #include <cmath>
+          #include <FL/Fl.H>
+          #include <FL/fl_draw.H>
+          #include "ModernKnob.h"
+
+          ModernKnob::ModernKnob(int x, int y, int w, int h, const char *label)
+              : Fl_Osc_Dial(x, y, w, h, label)
+          {
+          }
+
+          void ModernKnob::draw()
+          {
+              const int cx  = x(), cy = y();
+              const int rad = (w() > h() ? h() : w()) & ~1;
+              if (rad < 6)
+                  return;
+
+              const double range = maximum() - minimum();
+              double f = (range != 0.0) ? (value() - minimum()) / range : 0.0;
+              if (f < 0.0) f = 0.0;
+              if (f > 1.0) f = 1.0;
+
+              const double startA = 225.0, sweep = 270.0;
+              const double ang    = startA - sweep * f;
+
+              int lw = rad / 10;
+              if (lw < 2) lw = 2;
+              const int arcInset = lw / 2 + 1;
+
+              pdialcolor(14, 18, 24);
+              fl_pie(cx, cy, rad, rad, 0, 360);
+              pdialcolor(28, 34, 42);
+              fl_pie(cx + 1, cy + 1, rad - 2, rad - 2, 0, 360);
+
+              const int ax = cx + arcInset, ay = cy + arcInset, ad = rad - 2 * arcInset;
+              fl_line_style(FL_SOLID, lw, 0);
+              pdialcolor(46, 56, 68);
+              fl_arc(ax, ay, ad, ad, startA - sweep, startA);
+              if (f > 0.0) {
+                  pdialcolor(0, 225, 115);
+                  fl_arc(ax, ay, ad, ad, ang, startA);
+              }
+              fl_line_style(0);
+
+              const double rr   = rad / 2.0;
+              const double rad_ = ang * 3.14159265358979323846 / 180.0;
+              const double dx   = std::cos(rad_), dy = -std::sin(rad_);
+              const double r0   = rr * 0.25, r1 = rr * 0.68;
+              fl_line_style(FL_SOLID, rad > 24 ? 2 : 1, 0);
+              pdialcolor(225, 250, 238);
+              fl_line((int)(cx + rr + dx * r0 + 0.5), (int)(cy + rr + dy * r0 + 0.5),
+                      (int)(cx + rr + dx * r1 + 0.5), (int)(cy + rr + dy * r1 + 0.5));
+              fl_line_style(0);
+          }
+          ''')
+
+          print('stage 41 fixes applied')
           PYEOF
       - name: Configure
         run: |
