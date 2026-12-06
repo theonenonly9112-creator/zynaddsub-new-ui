@@ -9041,6 +9041,84 @@ jobs:
 
           print('stage 41 fixes applied')
           PYEOF
+      - name: "Stage 42 (Fix plugin unload Runtime crash + ADnoteUI Modulator Type dropdown glitch)"
+        run: |
+          cd zynaddsubfx-3.0.3
+          python3 - <<'PYEOF'
+          def rd(p):
+              return open(p).read()
+          def wr(p, s):
+              open(p, 'w').write(s)
+          def sub1(path, old, new, n=1):
+              s = rd(path)
+              c = s.count(old)
+              assert c == n, (path, old[:80], c)
+              wr(path, s.replace(old, new))
+
+          # ---------------------------------------------------------------- 1. Fix plugin unload crash (ZynAddSubFX.cpp & DistrhoPluginVST.cpp)
+          Z = 'src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp'
+          sub1(Z,
+               '      MiddleWareThread()\n'
+               '          : Thread("ZynMiddleWare"),\n'
+               '            middleware(nullptr) {}\n\n'
+               '      void start(zyn::MiddleWare* const mw) noexcept\n'
+               '      {\n'
+               '          middleware = mw;\n'
+               '          startThread();\n'
+               '      }\n\n'
+               '      void stop() noexcept\n'
+               '      {\n'
+               '          stopThread(1000);\n'
+               '          middleware = nullptr;\n'
+               '      }\n\n'
+               'protected:\n'
+               '    void run() noexcept override\n'
+               '    {\n'
+               '        for (; ! shouldThreadExit();)\n'
+               '        {\n'
+               '            try {\n'
+               '                middleware->tick();\n',
+               '      MiddleWareThread()\n'
+               '          : Thread("ZynMiddleWare"),\n'
+               '            middleware(nullptr),\n'
+               '            stopping(false) {}\n\n'
+               '      void start(zyn::MiddleWare* const mw) noexcept\n'
+               '      {\n'
+               '          stopping.store(false);\n'
+               '          middleware = mw;\n'
+               '          startThread();\n'
+               '      }\n\n'
+               '      void stop() noexcept\n'
+               '      {\n'
+               '          stopping.store(true);\n'
+               '          stopThread(-1);\n'
+               '          middleware = nullptr;\n'
+               '      }\n\n'
+               'protected:\n'
+               '    void run() noexcept override\n'
+               '    {\n'
+               '        for (; ! shouldThreadExit() && ! stopping.load();)\n'
+               '        {\n'
+               '            try {\n'
+               '                if (middleware && ! stopping.load())\n'
+               '                    middleware->tick();\n')
+          sub1(Z,
+               'private:\n    zyn::MiddleWare* middleware;\n',
+               'private:\n    zyn::MiddleWare* middleware;\n    std::atomic<bool> stopping;\n')
+
+          # Ensure external VST editor process & window close cleanly before PluginVst destruction
+          V = 'DPF/distrho/src/DistrhoPluginVST.cpp'
+          sub1(V,
+               '        case effClose:\n            delete this;\n            return 0;\n',
+               '        case effClose:\n#if DISTRHO_OS_WINDOWS && ! DISTRHO_PLUGIN_HAS_UI\n            zynEditor.close();\n#endif\n            delete this;\n            return 0;\n')
+
+          # ---------------------------------------------------------------- 2. Fix ADnoteUI Modulator Type dropdown glitch
+          sub1('src/UI/ADnoteUI.fl',
+               '            callback {if (o->value()==0) voiceFMparametersgroup->deactivate();\nelse voiceFMparametersgroup->activate();\no->redraw();}',
+               '            callback {if (o->value()==0) voiceFMparametersgroup->deactivate();\nelse voiceFMparametersgroup->activate();\nif (o->parent()) o->parent()->redraw();\no->show();\no->damage(FL_DAMAGE_ALL);\no->redraw();}')
+
+          print('stage 42 fixes applied')
+          PYEOF
       - name: Configure
         run: |
           cd zynaddsubfx-3.0.3
