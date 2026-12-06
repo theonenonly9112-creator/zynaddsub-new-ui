@@ -10010,7 +10010,7 @@ jobs:
                '        [](const char *m, RtData &d) {\n'
                '            Master *M = (Master*)d.obj;\n'
                '            if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.currentStep);\n'
-               '        }},\n'
+               '        }},\n')
 
           sub1(C, '    arp.setSink(&Master::arpSink, this);\n',
                '    arp.setSink(&Master::arpSink, this);\n    seq.setSink(&Master::seqSink, this);\n')
