@@ -8882,10 +8882,7 @@ jobs:
                '        case FL_PUSH:\n            getPos();\n            showReadout();\n')
           sub1('src/UI/WidgetPDial.cpp',
                '            tipwin->showValue(transform(value()));\n',
-               '            showReadout();\n')
-          sub1('src/UI/WidgetPDial.cpp',
-               '            tipwin->showValue(transform(value()));\n',
-               '            showReadout();\n')
+               '            showReadout();\n', 2)
           sub1('src/UI/WidgetPDial.cpp',
                '        case FL_ENTER:\n            getPos();\n            tipwin->showText();\n            return 1;\n',
                '        case FL_ENTER:\n            getPos();\n            showReadout();\n            return 1;\n')
