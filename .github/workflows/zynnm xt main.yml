@@ -8722,7 +8722,7 @@ jobs:
           # Ensure FilterUI::refresh() explicitly requests all filter dial values from the engine
           sub1('src/UI/FilterUI.fl',
                'filterparamswindow->redraw();} {}',
-               'cfreqdial->update();\nqdial->update();\nfreqtrdial->update();\nvsnsadial->update();\nvsnsdial->update();\ngaindial->update();\nfilterparamswindow->redraw();} {}')
+               'cfreqdial->update();\nqdial->update();\nfreqtrdial->update();\nif(!alt_root.empty()) { vsnsadial->update(); vsnsdial->update(); }\ngaindial->update();\nfilterparamswindow->redraw();} {}')
 
           # In UnifiedShell.cpp, force OSC damage("/") whenever switching engine tabs or embedding an engine
           U = 'src/UI/UnifiedShell.cpp'
@@ -9114,6 +9114,952 @@ jobs:
 
           print('stage 42 fixes applied')
           PYEOF
+      - name: "Stage 43 (Eclipsis-style 32-step Sequencer in SEQUENCE -> SEQUENCER sub-tab)"
+        run: |
+          cd zynaddsubfx-3.0.3
+
+          # ---------------------------------------------------------------- 1. DSP/MIDI Engine: src/Misc/ZynSeq.h (header-only)
+          cat > src/Misc/ZynSeq.h <<'SEQHEOF'
+          #pragma once
+          // ZynSeq.h - ZYNNM XT 32-step Sequencer (ported from Helm step_sequencer math, zero JUCE/mopo)
+
+          class ZynSeq
+          {
+          public:
+              static const int kMaxSteps  = 32;
+              static const int kNumRates  = 10;
+
+              struct MidiEvent {
+                  int type;      // 1 = noteOn, 0 = noteOff
+                  int channel;
+                  int note;
+                  int velocity;
+                  bool isNoteOn() const { return type == 1; }
+              };
+
+              typedef void (*SinkFn)(void *user, const MidiEvent &ev);
+
+              bool   enabled;
+              int    rate;       // 0..9 (1/1 .. 1/64)
+              int    sync;       // 0 = Tempo, 1 = Free Hz (Helm StepSequencerSection::sync_)
+              double frequency;  // 0.1..20.0 Hz (Helm StepSequencerSection::frequency_)
+              int    retrigger;  // 0 = Off, 1 = Note On, 2 = Loop (Helm StepSequencerSection::retrigger_)
+              int    numSteps;   // 1..32
+              int    channel;    // 0..15
+              int    slide;      // 0..127 (Helm StepSequencerSection::smoothing_)
+
+              int    semitone[kMaxSteps]; // -12..+12
+              int    octave[kMaxSteps];   // -2..+2
+              int    gate[kMaxSteps];     // 0..100 (%)
+
+              int    currentStep;
+              double phaseSteps;
+              int    rootNote;
+              int    rootVel;
+              int    heldCount;
+              int    playingNote;
+              bool   gateOpen;
+
+              SinkFn sink;
+              void  *sinkUser;
+
+              ZynSeq()
+              {
+                  sink = 0;
+                  sinkUser = 0;
+                  reset();
+              }
+
+              void setSink(SinkFn fn, void *user)
+              {
+                  sink = fn;
+                  sinkUser = user;
+              }
+
+              void reset()
+              {
+                  enabled     = false;
+                  rate        = 6; // 1/16
+                  sync        = 0; // Tempo
+                  frequency   = 4.0;
+                  retrigger   = 1; // Note On
+                  numSteps    = 16;
+                  channel     = 0;
+                  slide       = 0;
+                  currentStep = 0;
+                  phaseSteps  = 0.0;
+                  rootNote    = -1;
+                  rootVel     = 100;
+                  heldCount   = 0;
+                  playingNote = -1;
+                  gateOpen    = false;
+
+                  for(int i = 0; i < kMaxSteps; ++i) {
+                      semitone[i] = 0;
+                      octave[i]   = 0;
+                      gate[i]     = (i % 2 == 0) ? 100 : 80;
+                  }
+              }
+
+              static double beatsPerStep(int rateIdx)
+              {
+                  static const double kBps[kNumRates] = {
+                      4.0, 2.0, 1.0, 2.0/3.0, 0.5, 1.0/3.0, 0.25, 1.0/6.0, 0.125, 0.0625
+                  };
+                  if(rateIdx < 0) rateIdx = 0;
+                  if(rateIdx >= kNumRates) rateIdx = kNumRates - 1;
+                  return kBps[rateIdx];
+              }
+
+              void stopPlayingNote()
+              {
+                  if(playingNote >= 0 && sink) {
+                      MidiEvent ev = {0, channel, playingNote, 0};
+                      sink(sinkUser, ev);
+                  }
+                  playingNote = -1;
+                  gateOpen    = false;
+              }
+
+              void allNotesOff()
+              {
+                  stopPlayingNote();
+                  heldCount   = 0;
+                  rootNote    = -1;
+                  currentStep = 0;
+                  phaseSteps  = 0.0;
+              }
+
+              bool playNote(int note, int vel)
+              {
+                  if(!enabled)
+                      return false;
+
+                  if(vel > 0) {
+                      const bool shouldReset = (retrigger == 1) || (retrigger == 0 && heldCount == 0);
+                      rootNote = note;
+                      rootVel  = vel;
+                      if(shouldReset) {
+                          currentStep = 0;
+                          phaseSteps  = 0.0;
+                          triggerStep(0);
+                      } else if(heldCount == 0) {
+                          triggerStep(currentStep);
+                      }
+                      ++heldCount;
+                  } else {
+                      if(heldCount > 0) --heldCount;
+                      if(heldCount <= 0) {
+                          heldCount = 0;
+                          stopPlayingNote();
+                          rootNote = -1;
+                      }
+                  }
+                  return true;
+              }
+
+              void triggerStep(int stepIdx)
+              {
+                  if(rootNote < 0 || !sink)
+                      return;
+                  if(stepIdx < 0 || stepIdx >= kMaxSteps)
+                      return;
+
+                  stopPlayingNote();
+
+                  int g = gate[stepIdx];
+                  if(g <= 0)
+                      return;
+
+                  int n = rootNote + semitone[stepIdx] + octave[stepIdx] * 12;
+                  if(n < 0) n = 0;
+                  if(n > 127) n = 127;
+
+                  int v = (rootVel * g) / 100;
+                  if(v < 1) v = 1;
+                  if(v > 127) v = 127;
+
+                  playingNote = n;
+                  gateOpen    = true;
+                  MidiEvent ev = {1, channel, playingNote, v};
+                  sink(sinkUser, ev);
+              }
+
+              void tick(double dtSeconds, double bpm)
+              {
+                  if(!enabled || heldCount <= 0 || rootNote < 0)
+                      return;
+                  if(dtSeconds <= 0.0)
+                      return;
+                  if(bpm < 20.0)  bpm = 20.0;
+                  if(bpm > 300.0) bpm = 300.0;
+
+                  const double freqHz = (frequency < 0.1) ? 0.1 : ((frequency > 20.0) ? 20.0 : frequency);
+                  const double stepsPerSec = (sync == 1) ? freqHz : ((bpm / 60.0) / beatsPerStep(rate));
+                  phaseSteps += stepsPerSec * dtSeconds;
+
+                  int steps = numSteps;
+                  if(steps < 1) steps = 1;
+                  if(steps > kMaxSteps) steps = kMaxSteps;
+
+                  if(gateOpen) {
+                      double frac = phaseSteps - (int)phaseSteps;
+                      double gateFrac = (double)gate[currentStep] / 100.0;
+                      if(gateFrac < 0.98 && frac >= gateFrac)
+                          stopPlayingNote();
+                  }
+
+                  if(phaseSteps >= 1.0) {
+                      int adv = (int)phaseSteps;
+                      phaseSteps -= (double)adv;
+                      currentStep = (currentStep + adv) % steps;
+                      triggerStep(currentStep);
+                  }
+              }
+          };
+          SEQHEOF
+
+          # ---------------------------------------------------------------- 2. UI Panel: src/UI/SeqPanel.h (Eclipsis-style FLTK UI)
+          cat > src/UI/SeqPanel.h <<'SEQUEOF'
+          #pragma once
+          // SeqPanel.h - ZYNNM XT SEQUENCE tab > SEQUENCER sub-tab
+          // Uses Helm GraphicalStepSequencer & StepSequencerSection math (zero JUCE/mopo) + Eclipsis 32-step grid
+
+          #include <FL/Fl.H>
+          #include <FL/Fl_Box.H>
+          #include <FL/Fl_Button.H>
+          #include <FL/Fl_Group.H>
+          #include <FL/Fl_Menu_Item.H>
+          #include <FL/fl_draw.H>
+          #include <cmath>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include "Fl_Osc_Pane.H"
+          #include "Fl_Osc_Widget.H"
+          #include "Fl_Osc_Check.H"
+          #include "Fl_Osc_Choice.H"
+          #include "Fl_Osc_Counter.H"
+          #include "Fl_Osc_Slider.H"
+
+          // Constants from Helm step_sequencer_section.cpp
+          #define SEQ_CONTROL_SECTION_WIDTH 45
+          #define SEQ_TEXT_HEIGHT           16
+          #define SEQ_TEXT_WIDTH            42
+          #define SEQ_SLIDER_WIDTH          36
+
+          class SeqGridWidget : public Fl_Widget, public Fl_Osc_Widget
+          {
+          public:
+              int semi[32];
+              int oct[32];
+              int gate[32];
+              int num_steps_;
+              int last_step_;
+              int highlighted_step_;
+              int last_edit_x_;
+              int last_edit_y_;
+              int dragZone_; // 0=semi, 1=oct, 2=gate
+              bool show_feedback_;
+
+              SeqGridWidget(int X, int Y, int W, int H)
+                  : Fl_Widget(X, Y, W, H), Fl_Osc_Widget(this),
+                    num_steps_(16), last_step_(-1), highlighted_step_(-1),
+                    last_edit_x_(0), last_edit_y_(0), dragZone_(-1), show_feedback_(true)
+              {
+                  for(int i = 0; i < 32; ++i) {
+                      semi[i] = 0;
+                      oct[i]  = 0;
+                      gate[i] = (i % 2 == 0) ? 100 : 80;
+                  }
+                  Fl::add_timeout(0.05, timer_cb, this);
+              }
+
+              ~SeqGridWidget() override
+              {
+                  Fl::remove_timeout(timer_cb, this);
+              }
+
+              void initPorts()
+              {
+                  oscRegister("Pseq_steps");
+                  oscRegister("Pseq_cur_step");
+              }
+
+              void showRealtimeFeedback(bool show_feedback = true)
+              {
+                  show_feedback_ = show_feedback;
+                  if(!show_feedback_) {
+                      last_step_ = -1;
+                      redraw();
+                  }
+              }
+
+              // Helm GraphicalStepSequencer::getHoveredStep math
+              int getHoveredStep(int mx) const
+              {
+                  const int W = w() > 0 ? w() : 1;
+                  int s = ((mx - x()) * 32) / W;
+                  if(s < 0) s = 0;
+                  if(s > 31) s = 31;
+                  return s;
+              }
+
+              // Helm GraphicalStepSequencer::updateHover math
+              void updateHover(int step_index)
+              {
+                  if(highlighted_step_ != step_index) {
+                      highlighted_step_ = step_index;
+                      redraw();
+                  }
+              }
+
+              void setSemi(int s, int v)
+              {
+                  if(s < 0 || s >= 32) return;
+                  if(v < -12) v = -12;
+                  if(v > 12)  v = 12;
+                  semi[s] = v;
+                  char p[48];
+                  std::snprintf(p, sizeof(p), "Pseq_semi%d", s);
+                  oscWrite(p, "i", v);
+                  redraw();
+              }
+
+              void setOct(int s, int v)
+              {
+                  if(s < 0 || s >= 32) return;
+                  if(v < -2) v = -2;
+                  if(v > 2)  v = 2;
+                  oct[s] = v;
+                  char p[48];
+                  std::snprintf(p, sizeof(p), "Pseq_oct%d", s);
+                  oscWrite(p, "i", v);
+                  redraw();
+              }
+
+              void setGate(int s, int v)
+              {
+                  if(s < 0 || s >= 32) return;
+                  if(v < 0)   v = 0;
+                  if(v > 100) v = 100;
+                  gate[s] = v;
+                  char p[48];
+                  std::snprintf(p, sizeof(p), "Pseq_gate%d", s);
+                  oscWrite(p, "i", v);
+                  redraw();
+              }
+
+              void OSC_value(int v, const char *name) override
+              {
+                  if(name && std::strstr(name, "Pseq_cur_step")) {
+                      if(v != last_step_) {
+                          last_step_ = v;
+                          redraw();
+                      }
+                      return;
+                  }
+                  if(v < 1) v = 1;
+                  if(v > 32) v = 32;
+                  num_steps_ = v;
+                  redraw();
+              }
+
+              void update() override
+              {
+                  if(osc) {
+                      oscWrite("Pseq_steps", "");
+                      oscWrite("Pseq_cur_step", "");
+                  }
+              }
+
+              // Helm GraphicalStepSequencer::changeStep + zero-snap math
+              void changeStepAt(int s, int ry, bool isPush)
+              {
+                  const int bodyH = h() - 18;
+                  const int semiH = (bodyH * 55) / 100;
+                  const int octH  = (bodyH * 14) / 100;
+                  const int gateY = y() + semiH + octH;
+                  const int gateH = bodyH - semiH - octH;
+
+                  if(dragZone_ == 0) {
+                      double frac = 1.0 - (double)(ry - y()) / (double)(semiH > 1 ? semiH : 1);
+                      double raw = frac * 24.0 - 12.0;
+                      // Helm snapToValue(true, 0.0)
+                      if(std::fabs(raw) < 0.35) raw = 0.0;
+                      int val = (int)(raw >= 0.0 ? raw + 0.5 : raw - 0.5);
+                      setSemi(s, val);
+                  } else if(dragZone_ == 1) {
+                      if(isPush) {
+                          int next = oct[s] + (Fl::event_button() == FL_RIGHT_MOUSE ? -1 : 1);
+                          if(next > 2) next = -2;
+                          if(next < -2) next = 2;
+                          setOct(s, next);
+                      }
+                  } else if(dragZone_ == 2) {
+                      double frac = 1.0 - (double)(ry - gateY) / (double)(gateH > 1 ? gateH : 1);
+                      int val = (int)(frac * 100.0 + 0.5);
+                      setGate(s, val);
+                  }
+              }
+
+              int handle(int ev) override
+              {
+                  const int bodyH = h() - 18;
+                  const int semiH = (bodyH * 55) / 100;
+                  const int octH  = (bodyH * 14) / 100;
+                  const int gateY = y() + semiH + octH;
+
+                  if(ev == FL_MOVE) {
+                      updateHover(getHoveredStep(Fl::event_x()));
+                      return 1;
+                  }
+                  if(ev == FL_LEAVE) {
+                      updateHover(-1);
+                      return 1;
+                  }
+                  if(ev == FL_PUSH) {
+                      int ex = Fl::event_x();
+                      int ey = Fl::event_y();
+                      if(ey < y() + semiH) dragZone_ = 0;
+                      else if(ey < gateY)  dragZone_ = 1;
+                      else                 dragZone_ = 2;
+
+                      int s = getHoveredStep(ex);
+                      updateHover(s);
+                      changeStepAt(s, ey, true);
+                      last_edit_x_ = ex;
+                      last_edit_y_ = ey;
+                      return 1;
+                  }
+                  if(ev == FL_DRAG) {
+                      int ex = Fl::event_x();
+                      int ey = Fl::event_y();
+                      int from_step = getHoveredStep(last_edit_x_);
+                      int to_step   = getHoveredStep(ex);
+                      int dir  = (to_step >= from_step) ? 1 : -1;
+                      int span = (to_step - from_step) * dir;
+                      for(int i = 0; i <= span; ++i) {
+                          int s = from_step + i * dir;
+                          double t = (span > 0) ? (double)i / (double)span : 1.0;
+                          int interp_y = (int)(last_edit_y_ + t * (double)(ey - last_edit_y_) + 0.5);
+                          changeStepAt(s, interp_y, false);
+                      }
+                      updateHover(to_step);
+                      last_edit_x_ = ex;
+                      last_edit_y_ = ey;
+                      return 1;
+                  }
+                  return Fl_Widget::handle(ev);
+              }
+
+              void draw() override
+              {
+                  const int X = x(), Y = y(), W = w(), H = h();
+                  const int footerH = 18;
+                  const int bodyH   = H - footerH;
+                  const int semiH   = (bodyH * 55) / 100;
+                  const int octH    = (bodyH * 14) / 100;
+                  const int gateY   = Y + semiH + octH;
+                  const int gateH   = bodyH - semiH - octH;
+
+                  fl_color(fl_rgb_color(10, 20, 28));
+                  fl_rectf(X, Y, W, H);
+
+                  for(int s = 0; s < 32; ++s) {
+                      const int sx = X + (s * W) / 32;
+                      const int sw = X + ((s + 1) * W) / 32 - sx;
+                      const bool active  = (s < num_steps_);
+                      const bool hovered = (s == highlighted_step_);
+                      const bool playing = show_feedback_ && (s == last_step_);
+
+                      if(playing)
+                          fl_color(fl_rgb_color(24, 84, 92));
+                      else if(hovered)
+                          fl_color(active ? fl_rgb_color(20, 68, 78) : fl_rgb_color(16, 32, 44));
+                      else
+                          fl_color(active ? fl_rgb_color(16, 52, 62) : fl_rgb_color(12, 24, 34));
+                      fl_rectf(sx, Y, sw - 1, bodyH);
+
+                      // Zero-line reference in semitone grid
+                      const int zeroY = Y + (12 * semiH) / 25;
+                      fl_color(fl_rgb_color(32, 72, 82));
+                      fl_line(sx, zeroY, sx + sw - 1, zeroY);
+
+                      // Semitone cell (25 rows: +12 down to -12)
+                      const int rowH = semiH / 25;
+                      const int rowIdx = 12 - semi[s];
+                      const int cy = Y + (rowIdx * semiH) / 25;
+                      fl_color(active ? fl_rgb_color(0, 185, 165) : fl_rgb_color(24, 60, 68));
+                      fl_rectf(sx + 1, cy, sw - 3, rowH > 10 ? rowH : 10);
+
+                      char buf[16];
+                      std::snprintf(buf, sizeof(buf), "%d", semi[s]);
+                      fl_font(FL_HELVETICA_BOLD, 9);
+                      fl_color(active ? fl_rgb_color(240, 255, 250) : fl_rgb_color(90, 120, 130));
+                      fl_draw(buf, sx + 1, cy, sw - 3, rowH > 10 ? rowH : 10, FL_ALIGN_CENTER);
+
+                      // Octave lane
+                      fl_color(fl_rgb_color(24, 42, 54));
+                      fl_line(sx, Y + semiH, sx + sw - 1, Y + semiH);
+                      std::snprintf(buf, sizeof(buf), "%+d", oct[s]);
+                      if(oct[s] == 0) std::strcpy(buf, "0");
+                      fl_color(active ? fl_rgb_color(120, 230, 220) : fl_rgb_color(60, 85, 95));
+                      fl_draw(buf, sx, Y + semiH, sw - 1, octH, FL_ALIGN_CENTER);
+
+                      // Gate / Dynamics bar
+                      fl_color(fl_rgb_color(24, 42, 54));
+                      fl_line(sx, gateY, sx + sw - 1, gateY);
+                      const int gh = (gate[s] * (gateH - 14)) / 100;
+                      if(gh > 0) {
+                          fl_color(active ? fl_rgb_color(0, 215, 115) : fl_rgb_color(20, 75, 55));
+                          fl_rectf(sx + 2, gateY + gateH - gh, sw - 5, gh);
+                      }
+                      std::snprintf(buf, sizeof(buf), "%d", gate[s]);
+                      fl_font(FL_HELVETICA, 8);
+                      fl_color(active ? fl_rgb_color(200, 255, 220) : fl_rgb_color(70, 95, 105));
+                      fl_draw(buf, sx, gateY + 1, sw - 1, 12, FL_ALIGN_CENTER);
+
+                      // Step number footer
+                      std::snprintf(buf, sizeof(buf), "%d", s + 1);
+                      fl_font(FL_HELVETICA_BOLD, 9);
+                      fl_color(playing ? fl_rgb_color(0, 255, 140) : (active ? fl_rgb_color(210, 240, 235) : fl_rgb_color(70, 90, 100)));
+                      fl_draw(buf, sx, Y + bodyH, sw - 1, footerH, FL_ALIGN_CENTER);
+                  }
+              }
+
+          private:
+              static void timer_cb(void *d)
+              {
+                  SeqGridWidget *g = static_cast<SeqGridWidget*>(d);
+                  if(g->show_feedback_ && g->visible_r() && g->osc)
+                      g->oscWrite("Pseq_cur_step", "");
+                  Fl::repeat_timeout(0.05, timer_cb, d);
+              }
+          };
+
+          class SeqPanel : public Fl_Osc_Group
+          {
+          public:
+              SeqGridWidget *grid;
+
+              SeqPanel(int X, int Y, int W, int H, Fl_Osc_Interface *osc_)
+                  : Fl_Osc_Group(X, Y, W, H)
+              {
+                  osc  = osc_;
+                  base = "/";
+                  box(FL_FLAT_BOX);
+                  color(fl_rgb_color(16, 24, 32));
+
+                  const int pad  = 8;
+                  const int sideW = 228;
+                  const int gridW = W - sideW - 3 * pad;
+                  const int gridH = H - 2 * pad;
+
+                  grid = new SeqGridWidget(X + pad, Y + pad, gridW, gridH);
+                  grid->initPorts();
+
+                  const int sx = X + pad + gridW + pad;
+                  int sy = Y + pad;
+
+                  Fl_Box *hdr = new Fl_Box(sx, sy, sideW, 18, "GLOBAL SETUP");
+                  hdr->box(FL_NO_BOX);
+                  hdr->labelfont(FL_HELVETICA_BOLD);
+                  hdr->labelsize(11);
+                  hdr->labelcolor(fl_rgb_color(0, 215, 120));
+                  hdr->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT);
+                  sy += 20;
+
+                  Fl_Osc_Check *en = new Fl_Osc_Check(sx, sy, 110, 22, "Sequencer On");
+                  en->labelsize(11);
+                  en->init("Pseq_enabled");
+
+                  static const Fl_Menu_Item syncs[] = {
+                      {"Tempo"}, {"Free Hz"}, {0}
+                  };
+                  Fl_Osc_Choice *syc = new Fl_Osc_Choice(sx + 114, sy, sideW - 114, 22);
+                  syc->textsize(11);
+                  syc->menu(syncs);
+                  syc->init("Pseq_sync", 0);
+                  sy += 26;
+
+                  static const Fl_Menu_Item rates[] = {
+                      {"1/1"}, {"1/2"}, {"1/4"}, {"1/4T"}, {"1/8"}, {"1/8T"},
+                      {"1/16"}, {"1/16T"}, {"1/32"}, {"1/64"}, {0}
+                  };
+                  Fl_Osc_Choice *rt = new Fl_Osc_Choice(sx + 48, sy, 82, 22, "Rate");
+                  rt->align(FL_ALIGN_LEFT);
+                  rt->labelsize(11);
+                  rt->textsize(11);
+                  rt->menu(rates);
+                  rt->init("Pseq_rate", 0);
+
+                  Fl_Osc_Counter *steps = new Fl_Osc_Counter(sx + 168, sy, sideW - 168, 22, "Steps");
+                  steps->align(FL_ALIGN_LEFT);
+                  steps->labelsize(11);
+                  steps->textsize(11);
+                  steps->bounds(1, 32);
+                  steps->step(1);
+                  steps->lstep(4);
+                  steps->value(16);
+                  steps->init("Pseq_steps", 'i', 0);
+                  steps->callback(steps_cb, this);
+                  sy += 26;
+
+                  static const Fl_Menu_Item retrigs[] = {
+                      {"Off"}, {"Note On"}, {"Loop"}, {0}
+                  };
+                  Fl_Osc_Choice *ret = new Fl_Osc_Choice(sx + 48, sy, 82, 22, "Retrig");
+                  ret->align(FL_ALIGN_LEFT);
+                  ret->labelsize(11);
+                  ret->textsize(11);
+                  ret->menu(retrigs);
+                  ret->init("Pseq_retrigger", 0);
+
+                  Fl_Osc_Slider *frq = new Fl_Osc_Slider(sx + 168, sy + 2, sideW - 168, SEQ_TEXT_HEIGHT, "Hz");
+                  frq->type(FL_HORIZONTAL);
+                  frq->align(FL_ALIGN_LEFT);
+                  frq->labelsize(11);
+                  frq->bounds(1, 200);
+                  frq->step(1);
+                  frq->init("Pseq_freq", 'i');
+                  sy += 28;
+
+                  // SEMITONE section
+                  Fl_Box *sh = new Fl_Box(sx, sy, sideW, 16, "SEMITONE");
+                  sh->box(FL_NO_BOX);
+                  sh->labelfont(FL_HELVETICA_BOLD);
+                  sh->labelsize(11);
+                  sh->labelcolor(fl_rgb_color(0, 215, 120));
+                  sh->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT);
+                  sy += 18;
+
+                  Fl_Button *rSemi = new Fl_Button(sx, sy, 76, 22, "Random");
+                  rSemi->labelsize(11);
+                  rSemi->callback(rand_semi_cb, this);
+                  Fl_Button *sL = new Fl_Button(sx + 80, sy, 32, 22, "<");
+                  sL->labelsize(11);
+                  sL->callback(shift_semi_l_cb, this);
+                  Fl_Button *sR = new Fl_Button(sx + 115, sy, 32, 22, ">");
+                  sR->labelsize(11);
+                  sR->callback(shift_semi_r_cb, this);
+                  Fl_Button *cSemi = new Fl_Button(sx + 151, sy, sideW - 151, 22, "Reset 0");
+                  cSemi->labelsize(11);
+                  cSemi->callback(clr_semi_cb, this);
+                  sy += 28;
+
+                  // OCTAVE section
+                  Fl_Box *oh = new Fl_Box(sx, sy, sideW, 16, "OCTAVE");
+                  oh->box(FL_NO_BOX);
+                  oh->labelfont(FL_HELVETICA_BOLD);
+                  oh->labelsize(11);
+                  oh->labelcolor(fl_rgb_color(0, 215, 120));
+                  oh->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT);
+                  sy += 18;
+
+                  Fl_Button *oL = new Fl_Button(sx, sy, 48, 22, "<");
+                  oL->labelsize(11);
+                  oL->callback(shift_oct_l_cb, this);
+                  Fl_Button *oR = new Fl_Button(sx + 52, sy, 48, 22, ">");
+                  oR->labelsize(11);
+                  oR->callback(shift_oct_r_cb, this);
+                  Fl_Button *cOct = new Fl_Button(sx + 104, sy, sideW - 104, 22, "Reset 0");
+                  cOct->labelsize(11);
+                  cOct->callback(clr_oct_cb, this);
+                  sy += 28;
+
+                  // GATE / DYNAMICS section
+                  Fl_Box *gh = new Fl_Box(sx, sy, sideW, 16, "GATE / DYNAMICS");
+                  gh->box(FL_NO_BOX);
+                  gh->labelfont(FL_HELVETICA_BOLD);
+                  gh->labelsize(11);
+                  gh->labelcolor(fl_rgb_color(0, 215, 120));
+                  gh->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT);
+                  sy += 18;
+
+                  Fl_Button *rGate = new Fl_Button(sx, sy, 110, 22, "Rand Gate");
+                  rGate->labelsize(11);
+                  rGate->callback(rand_gate_cb, this);
+                  Fl_Button *fGate = new Fl_Button(sx + 114, sy, sideW - 114, 22, "All 100%");
+                  fGate->labelsize(11);
+                  fGate->callback(full_gate_cb, this);
+                  sy += 28;
+
+                  Fl_Osc_Slider *sl = new Fl_Osc_Slider(sx, sy, sideW, SEQ_TEXT_HEIGHT, "Slide");
+                  sl->type(FL_HORIZONTAL);
+                  sl->align(FL_ALIGN_BOTTOM_LEFT);
+                  sl->labelsize(11);
+                  sl->bounds(0, 127);
+                  sl->step(1);
+                  sl->init("Pseq_slide", 'i');
+
+                  end();
+              }
+
+          private:
+              static void steps_cb(Fl_Widget *w, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  Fl_Osc_Counter *c = static_cast<Fl_Osc_Counter*>(w);
+                  p->grid->num_steps_ = (int)c->value();
+                  p->grid->redraw();
+              }
+              static void rand_semi_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  static const int kumoi[5] = {0, 2, 3, 7, 9};
+                  for(int i = 0; i < 32; ++i)
+                      p->grid->setSemi(i, kumoi[std::rand() % 5] + (std::rand() % 2) * 12);
+              }
+              static void shift_semi_l_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  const int n = p->grid->num_steps_;
+                  if(n <= 1) return;
+                  int first = p->grid->semi[0];
+                  for(int i = 0; i < n - 1; ++i) p->grid->setSemi(i, p->grid->semi[i + 1]);
+                  p->grid->setSemi(n - 1, first);
+              }
+              static void shift_semi_r_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  const int n = p->grid->num_steps_;
+                  if(n <= 1) return;
+                  int last = p->grid->semi[n - 1];
+                  for(int i = n - 1; i > 0; --i) p->grid->setSemi(i, p->grid->semi[i - 1]);
+                  p->grid->setSemi(0, last);
+              }
+              static void clr_semi_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  for(int i = 0; i < 32; ++i) p->grid->setSemi(i, 0);
+              }
+              static void shift_oct_l_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  const int n = p->grid->num_steps_;
+                  if(n <= 1) return;
+                  int first = p->grid->oct[0];
+                  for(int i = 0; i < n - 1; ++i) p->grid->setOct(i, p->grid->oct[i + 1]);
+                  p->grid->setOct(n - 1, first);
+              }
+              static void shift_oct_r_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  const int n = p->grid->num_steps_;
+                  if(n <= 1) return;
+                  int last = p->grid->oct[n - 1];
+                  for(int i = n - 1; i > 0; --i) p->grid->setOct(i, p->grid->oct[i - 1]);
+                  p->grid->setOct(0, last);
+              }
+              static void clr_oct_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  for(int i = 0; i < 32; ++i) p->grid->setOct(i, 0);
+              }
+              static void rand_gate_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  for(int i = 0; i < 32; ++i) p->grid->setGate(i, (std::rand() % 5) * 25);
+              }
+              static void full_gate_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  for(int i = 0; i < 32; ++i) p->grid->setGate(i, 100);
+              }
+          };
+          SEQUEOF
+
+          # ---------------------------------------------------------------- 3. Wire ZynSeq into Master + CMake + UnifiedShell
+          python3 - <<'PYEOF'
+          def rd(p):
+              return open(p).read()
+          def wr(p, s):
+              open(p, 'w').write(s)
+          def sub1(path, old, new, n=1):
+              s = rd(path)
+              c = s.count(old)
+              assert c == n, (path, old[:80], c)
+              wr(path, s.replace(old, new))
+
+          sub1('src/Misc/CMakeLists.txt', '\tMisc/ModMatrix.h\n', '\tMisc/ModMatrix.h\n\tMisc/ZynSeq.h\n')
+          sub1('src/UI/CMakeLists.txt', '        ModMatrixPanel.h\n', '        ModMatrixPanel.h\n        SeqPanel.h\n')
+
+          # Master.h
+          H = 'src/Misc/Master.h'
+          sub1(H, '#include "ModMatrix.h"\n', '#include "ModMatrix.h"\n#include "ZynSeq.h"\n')
+          sub1(H, '        void modTick(double seconds);\n',
+               '        void modTick(double seconds);\n'
+               '        ZynSeq seq;\n'
+               '        static void seqSink(void *user, const ZynSeq::MidiEvent &ev);\n')
+
+          # Master.cpp
+          C = 'src/Misc/Master.cpp'
+          seq_macros = r'''
+          #define ZYN_SEQ_STEP_PORT(S) \
+              {"Pseq_semi" #S "::i", rProp(parameter) rLinear(-12,12) rDefault(0) rDoc("Seq step semitone"), 0, \
+                  [](const char *m, RtData &d) { \
+                      Master *M = (Master*)d.obj; \
+                      if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.semitone[S]); \
+                      else if(rtosc_narguments(m)==1 && rtosc_type(m,0)=='i') { \
+                          M->seq.semitone[S] = limit<int>(rtosc_argument(m,0).i, -12, 12); \
+                          d.broadcast(d.loc, "i", M->seq.semitone[S]); \
+                      } \
+                  }}, \
+              {"Pseq_oct" #S "::i", rProp(parameter) rLinear(-2,2) rDefault(0) rDoc("Seq step octave"), 0, \
+                  [](const char *m, RtData &d) { \
+                      Master *M = (Master*)d.obj; \
+                      if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.octave[S]); \
+                      else if(rtosc_narguments(m)==1 && rtosc_type(m,0)=='i') { \
+                          M->seq.octave[S] = limit<int>(rtosc_argument(m,0).i, -2, 2); \
+                          d.broadcast(d.loc, "i", M->seq.octave[S]); \
+                      } \
+                  }}, \
+              {"Pseq_gate" #S "::i", rProp(parameter) rLinear(0,100) rDefault(100) rDoc("Seq step gate"), 0, \
+                  [](const char *m, RtData &d) { \
+                      Master *M = (Master*)d.obj; \
+                      if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.gate[S]); \
+                      else if(rtosc_narguments(m)==1 && rtosc_type(m,0)=='i') { \
+                          M->seq.gate[S] = limit<int>(rtosc_argument(m,0).i, 0, 100); \
+                          d.broadcast(d.loc, "i", M->seq.gate[S]); \
+                      } \
+                  }}
+
+          #define ZYN_SEQ_ALL_STEPS \
+              ZYN_SEQ_STEP_PORT(0),  ZYN_SEQ_STEP_PORT(1),  ZYN_SEQ_STEP_PORT(2),  ZYN_SEQ_STEP_PORT(3), \
+              ZYN_SEQ_STEP_PORT(4),  ZYN_SEQ_STEP_PORT(5),  ZYN_SEQ_STEP_PORT(6),  ZYN_SEQ_STEP_PORT(7), \
+              ZYN_SEQ_STEP_PORT(8),  ZYN_SEQ_STEP_PORT(9),  ZYN_SEQ_STEP_PORT(10), ZYN_SEQ_STEP_PORT(11), \
+              ZYN_SEQ_STEP_PORT(12), ZYN_SEQ_STEP_PORT(13), ZYN_SEQ_STEP_PORT(14), ZYN_SEQ_STEP_PORT(15), \
+              ZYN_SEQ_STEP_PORT(16), ZYN_SEQ_STEP_PORT(17), ZYN_SEQ_STEP_PORT(18), ZYN_SEQ_STEP_PORT(19), \
+              ZYN_SEQ_STEP_PORT(20), ZYN_SEQ_STEP_PORT(21), ZYN_SEQ_STEP_PORT(22), ZYN_SEQ_STEP_PORT(23), \
+              ZYN_SEQ_STEP_PORT(24), ZYN_SEQ_STEP_PORT(25), ZYN_SEQ_STEP_PORT(26), ZYN_SEQ_STEP_PORT(27), \
+              ZYN_SEQ_STEP_PORT(28), ZYN_SEQ_STEP_PORT(29), ZYN_SEQ_STEP_PORT(30), ZYN_SEQ_STEP_PORT(31)
+          '''
+
+          sub1(C, 'extern const Ports bankPorts;\n', seq_macros + '\nextern const Ports bankPorts;\n')
+          sub1(C, '    ZYN_MOD_ROW_PORTS(4), ZYN_MOD_ROW_PORTS(5), ZYN_MOD_ROW_PORTS(6), ZYN_MOD_ROW_PORTS(7),\n',
+               '    ZYN_MOD_ROW_PORTS(4), ZYN_MOD_ROW_PORTS(5), ZYN_MOD_ROW_PORTS(6), ZYN_MOD_ROW_PORTS(7),\n'
+               '    {"Pseq_enabled::T:F", rProp(parameter) rDefault(false) rDoc("Sequencer On"), 0,\n'
+               '        [](const char *m, RtData &d) {\n'
+               '            Master *M = (Master*)d.obj;\n'
+               '            if(rtosc_narguments(m)==0) d.reply(d.loc, M->seq.enabled ? "T" : "F");\n'
+               '            else {\n'
+               '                bool v = (rtosc_type(m,0)==\'T\');\n'
+               '                if(M->seq.enabled && !v) M->seq.allNotesOff();\n'
+               '                M->seq.enabled = v;\n'
+               '                d.broadcast(d.loc, v ? "T" : "F");\n'
+               '            }\n'
+               '        }},\n'
+               '    {"Pseq_rate::i", rProp(parameter) rLinear(0,9) rDefault(6) rDoc("Sequencer Rate"), 0,\n'
+               '        [](const char *m, RtData &d) {\n'
+               '            Master *M = (Master*)d.obj;\n'
+               '            if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.rate);\n'
+               '            else if(rtosc_narguments(m)==1 && rtosc_type(m,0)==\'i\') {\n'
+               '                M->seq.rate = limit<int>(rtosc_argument(m,0).i, 0, 9);\n'
+               '                d.broadcast(d.loc, "i", M->seq.rate);\n'
+               '            }\n'
+               '        }},\n'
+               '    {"Pseq_steps::i", rProp(parameter) rLinear(1,32) rDefault(16) rDoc("Sequencer Steps"), 0,\n'
+               '        [](const char *m, RtData &d) {\n'
+               '            Master *M = (Master*)d.obj;\n'
+               '            if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.numSteps);\n'
+               '            else if(rtosc_narguments(m)==1 && rtosc_type(m,0)==\'i\') {\n'
+               '                M->seq.numSteps = limit<int>(rtosc_argument(m,0).i, 1, 32);\n'
+               '                d.broadcast(d.loc, "i", M->seq.numSteps);\n'
+               '            }\n'
+               '        }},\n'
+               '    {"Pseq_slide::i", rProp(parameter) rLinear(0,127) rDefault(0) rDoc("Sequencer Slide"), 0,\n'
+               '        [](const char *m, RtData &d) {\n'
+               '            Master *M = (Master*)d.obj;\n'
+               '            if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.slide);\n'
+               '            else if(rtosc_narguments(m)==1 && rtosc_type(m,0)==\'i\') {\n'
+               '                M->seq.slide = limit<int>(rtosc_argument(m,0).i, 0, 127);\n'
+               '                d.broadcast(d.loc, "i", M->seq.slide);\n'
+               '            }\n'
+               '        }},\n'
+               '    ZYN_SEQ_ALL_STEPS,\n'
+               '    {"Pseq_sync::i", rProp(parameter) rLinear(0,1) rDefault(0) rDoc("Sequencer Sync"), 0,\n'
+               '        [](const char *m, RtData &d) {\n'
+               '            Master *M = (Master*)d.obj;\n'
+               '            if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.sync);\n'
+               '            else if(rtosc_narguments(m)==1 && rtosc_type(m,0)==\'i\') {\n'
+               '                M->seq.sync = limit<int>(rtosc_argument(m,0).i, 0, 1);\n'
+               '                d.broadcast(d.loc, "i", M->seq.sync);\n'
+               '            }\n'
+               '        }},\n'
+               '    {"Pseq_freq::i", rProp(parameter) rLinear(1,200) rDefault(40) rDoc("Sequencer Freq x10 Hz"), 0,\n'
+               '        [](const char *m, RtData &d) {\n'
+               '            Master *M = (Master*)d.obj;\n'
+               '            if(rtosc_narguments(m)==0) d.reply(d.loc, "i", (int)(M->seq.frequency * 10.0 + 0.5));\n'
+               '            else if(rtosc_narguments(m)==1 && rtosc_type(m,0)==\'i\') {\n'
+               '                int v = limit<int>(rtosc_argument(m,0).i, 1, 200);\n'
+               '                M->seq.frequency = (double)v / 10.0;\n'
+               '                d.broadcast(d.loc, "i", v);\n'
+               '            }\n'
+               '        }},\n'
+               '    {"Pseq_retrigger::i", rProp(parameter) rLinear(0,2) rDefault(1) rDoc("Sequencer Retrigger"), 0,\n'
+               '        [](const char *m, RtData &d) {\n'
+               '            Master *M = (Master*)d.obj;\n'
+               '            if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.retrigger);\n'
+               '            else if(rtosc_narguments(m)==1 && rtosc_type(m,0)==\'i\') {\n'
+               '                M->seq.retrigger = limit<int>(rtosc_argument(m,0).i, 0, 2);\n'
+               '                d.broadcast(d.loc, "i", M->seq.retrigger);\n'
+               '            }\n'
+               '        }},\n'
+               '    {"Pseq_cur_step::i", rProp(read-only) rDoc("Sequencer Current Step"), 0,\n'
+               '        [](const char *m, RtData &d) {\n'
+               '            Master *M = (Master*)d.obj;\n'
+               '            if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.currentStep);\n'
+               '        }},\n'
+
+          sub1(C, '    arp.setSink(&Master::arpSink, this);\n',
+               '    arp.setSink(&Master::arpSink, this);\n    seq.setSink(&Master::seqSink, this);\n')
+
+          sub1(C, '    if(chan == Parp_channel && arp.playNote(note, velocity))   // velocity 0 is a note off for the arpeggiator too\n        return;\n',
+               '    if(chan == Parp_channel && arp.playNote(note, velocity))\n        return;\n'
+               '    if(chan == seq.channel && seq.playNote(note, velocity))\n        return;\n')
+          sub1(C, '    if(chan == Parp_channel && arp.playNote(note, 0))\n        return;\n',
+               '    if(chan == Parp_channel && arp.playNote(note, 0))\n        return;\n'
+               '    if(chan == seq.channel && seq.playNote(note, 0))\n        return;\n')
+          sub1(C, '    modMatrix.allNotesOff();\n', '    modMatrix.allNotesOff();\n    seq.allNotesOff();\n')
+          sub1(C, '    modTick((double)synth.buffersize / (double)synth.samplerate);\n',
+               '    modTick((double)synth.buffersize / (double)synth.samplerate);\n'
+               '    seq.tick((double)synth.buffersize / (double)synth.samplerate, (arpHostBpm > 1.0) ? arpHostBpm : (double)Parp_bpm);\n')
+
+          sub1(C, 'void Master::arpSink(void *user, const ZynArp::MidiEvent &ev)\n',
+               'void Master::seqSink(void *user, const ZynSeq::MidiEvent &ev)\n'
+               '{\n'
+               '    Master *m = static_cast<Master *>(user);\n'
+               '    if(ev.isNoteOn()) m->noteOnRaw((char)ev.channel, (char)ev.note, (char)ev.velocity);\n'
+               '    else              m->noteOffRaw((char)ev.channel, (char)ev.note);\n'
+               '}\n\n'
+               'void Master::arpSink(void *user, const ZynArp::MidiEvent &ev)\n')
+
+          # UnifiedShell.cpp: add SEQUENCER sub-tab inside SEQUENCE tab
+          U = 'src/UI/UnifiedShell.cpp'
+          sub1(U, '#include "ArpPanel.h"\n', '#include "ArpPanel.h"\n#include "SeqPanel.h"\n')
+          sub1(U, '        g_seqpanel[0] = new ArpPanel(PAD, page_y + SEL_H + 10, apw, 236, ui->osc);\n',
+               '        g_seqpanel[0] = new ArpPanel(PAD, page_y + SEL_H + 10, apw, 236, ui->osc);\n'
+               '        Fl_Button *sb2 = new Fl_Button(PAD + 158, page_y + 2, 150, SEL_H, "SEQUENCER");\n'
+               '        sb2->type(FL_RADIO_BUTTON);\n'
+               '        sb2->box(FL_FLAT_BOX);\n'
+               '        sb2->down_box(FL_FLAT_BOX);\n'
+               '        sb2->color(fl_rgb_color(22, 30, 40));\n'
+               '        sb2->selection_color(fl_rgb_color(0, 128, 76));\n'
+               '        sb2->labelcolor(fl_rgb_color(215, 240, 230));\n'
+               '        sb2->labelfont(FL_HELVETICA_BOLD);\n'
+               '        sb2->labelsize(14);\n'
+               '        sb2->clear_visible_focus();\n'
+               '        sb2->callback(seq_sub_cb, (void *)(intptr_t)1);\n'
+               '        g_seqbtn[1] = sb2;\n'
+               '        const int spw = (WIN_W - 2 * PAD) < 1260 ? (WIN_W - 2 * PAD) : 1260;\n'
+               '        const int sph = page_h - SEL_H - 14;\n'
+               '        g_seqpanel[1] = new SeqPanel(PAD, page_y + SEL_H + 8, spw, sph > 360 ? sph : 360, ui->osc);\n')
+          sub1(U, '        themify(g_seqpanel[0], 1);\n',
+               '        themify(g_seqpanel[0], 1);\n        themify(g_seqpanel[1], 1);\n')
+
+          print('stage 43 sequencer applied')
+          PYEOF
       - name: Configure
         run: |
           cd zynaddsubfx-3.0.3
@@ -9402,4 +10348,3 @@ jobs:
           name: zyn-debug-symbols
           path: zyn-debug-symbols.zip
           if-no-files-found: ignore
-
