@@ -1,4 +1,4 @@
-name: Build Windows 32-bit (stage 45 - plugin unload abort fix, joined middleware thread, unload log markers)
+name: Build Windows 32-bit (stage 45 - plugin unload abort fix, own middleware thread, no scan hang, unload log markers)
 # stage 36 — adds the SEQUENCE tab with an ARPEGGIATOR sub tab (Enable, step length, direction, octaves, MIDI channel, tempo). Header only (ArpPanel.h), no new .cpp.
 # stage 35 — adds the ZynArp arpeggiator to the engine (ZynArp.h must be in the repository, next to the .tar.bz2): every MIDI input
 # goes through Master::noteOn/noteOff, the clock ticks in Master::AudioOut, the VST takes the tempo of the host (default 120).
@@ -8993,7 +8993,7 @@ jobs:
           print('stage 44 teardown fixes applied')
           PYEOF
 
-      - name: "Stage 45 (Fix plugin unload abort: joined Win32 middleware thread instead of a detached one + unload log markers + abort stack trace)"
+      - name: "Stage 45 (Fix plugin unload abort: own Win32 middleware thread instead of a detached one, no loader-lock hang, unload log markers, abort stack trace)"
         run: |
           cd zynaddsubfx-3.0.3
           python3 - <<'PYEOF'
@@ -9059,6 +9059,7 @@ jobs:
                 MiddleWareThread() noexcept
                     : middleware(nullptr),
                       stopping(false),
+                      finished(true),
                       handle(nullptr) {}
 
                 ~MiddleWareThread() noexcept
@@ -9075,21 +9076,29 @@ jobs:
                 {
                     stop();
                     stopping.store(false);
+                    finished.store(false);
                     middleware = mw;
                     handle = (HANDLE)_beginthreadex(nullptr, 0, &MiddleWareThread::entry, this, 0, nullptr);
-                    if (handle == nullptr)
+                    if (handle == nullptr) {
+                        finished.store(true);
                         zyn_plog("MiddleWareThread: could not start the thread");
+                    }
                 }
 
-                // returns only when the thread has COMPLETELY ended (a joined thread, not a detached one)
+                // Phase 1: wait for the thread's own "finished" flag (it never needs the loader lock for this).
+                // Phase 2: a SHORT timed join. Outside the loader lock the thread has fully ended at once. If the plugin is being
+                // destroyed from inside the DLL unload (DPF keeps a static plugin instance that dies there) the loader lock is held,
+                // the thread cannot finish exiting, and an INFINITE join would hang the plugin scan forever, so give up after 250 ms.
                 void stop() noexcept
                 {
                     stopping.store(true);
                     if (handle != nullptr) {
-                        WaitForSingleObject(handle, INFINITE);
+                        for (int i = 0; i < 3000 && ! finished.load(); ++i)
+                            Sleep(1);
+                        const DWORD r = WaitForSingleObject(handle, 250);
                         CloseHandle(handle);
                         handle = nullptr;
-                        zyn_plog("MiddleWareThread: joined");
+                        zyn_plog(r == WAIT_OBJECT_0 ? "MiddleWareThread: joined" : "MiddleWareThread: join timed out (loader lock?), continuing");
                     }
                     middleware = nullptr;
                 }
@@ -9113,10 +9122,12 @@ jobs:
 
                         Sleep(1);
                     }
+                    finished.store(true);
                 }
 
                 zyn::MiddleWare* middleware;
                 std::atomic<bool> stopping;
+                std::atomic<bool> finished;
                 HANDLE handle;
 
                 DISTRHO_DECLARE_NON_COPY_CLASS(MiddleWareThread)
