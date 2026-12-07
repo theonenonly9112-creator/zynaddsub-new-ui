@@ -8583,10 +8583,14 @@ jobs:
           cd zynaddsubfx-3.0.3
 
           # ---------------------------------------------------------------- 1. DSP/MIDI Engine: src/Misc/ZynSeq.h (header-only)
-          cp ../ZynSeq.h src/Misc/ZynSeq.h
-
-          # ---------------------------------------------------------------- 2. UI Panel: src/UI/SeqPanel.h (Eclipsis-style FLTK UI)
-          cp ../SeqPanel.h src/UI/SeqPanel.h
+          SEQH=$(find .. -maxdepth 3 -name ZynSeq.h -not -path '*/zynaddsubfx-3.0.3/*' | head -n 1)
+          SEQP=$(find .. -maxdepth 3 -name SeqPanel.h -not -path '*/zynaddsubfx-3.0.3/*' | head -n 1)
+          if [ -z "$SEQH" ] || [ -z "$SEQP" ]; then
+            echo "::error::ZynSeq.h or SeqPanel.h not found. Upload both to your GitHub repo."
+            exit 1
+          fi
+          cp "$SEQH" src/Misc/ZynSeq.h
+          cp "$SEQP" src/UI/SeqPanel.h
 
           # ---------------------------------------------------------------- 3. Wire ZynSeq into Master + CMake + UnifiedShell
           python3 - <<'PYEOF'
