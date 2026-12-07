@@ -8934,6 +8934,31 @@ jobs:
           # 2. DistrhoPluginVST.cpp: close external editor before destroying PluginVst on effClose + log effClose
           V = 'DPF/distrho/src/DistrhoPluginVST.cpp'
           sub1(V,
+               '#include "../../../src/zyn_plog.h"\n',
+               '#include <signal.h>\n#include <exception>\n#include "../../../src/zyn_plog.h"\n'
+               'static void zyn_vst_on_sigabrt(int) {\n'
+               '    signal(SIGABRT, SIG_DFL);\n'
+               '    zyn_plog("[ABORT] SIGABRT in VST dll");\n'
+               '    raise(SIGABRT);\n'
+               '}\n'
+               'static void zyn_vst_on_terminate() {\n'
+               '    std::exception_ptr p = std::current_exception();\n'
+               '    if(p) {\n'
+               '        try { std::rethrow_exception(p); }\n'
+               '        catch(const std::exception &e) { zyn_plog("[ABORT] std::terminate: %s", e.what()); }\n'
+               '        catch(...) { zyn_plog("[ABORT] std::terminate: unknown exception"); }\n'
+               '    } else {\n'
+               '        zyn_plog("[ABORT] std::terminate (no active exception)");\n'
+               '    }\n'
+               '    signal(SIGABRT, SIG_DFL);\n'
+               '    abort();\n'
+               '}\n')
+          sub1(V,
+               '    zyn_plog("VSTPluginMain: called by host");\n',
+               '    signal(SIGABRT, zyn_vst_on_sigabrt);\n'
+               '    std::set_terminate(zyn_vst_on_terminate);\n'
+               '    zyn_plog("VSTPluginMain: called by host");\n')
+          sub1(V,
                '    case effClose:\n'
                '        if (VstObject* const obj = vstObjectPtr)\n'
                '        {\n'
