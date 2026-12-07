@@ -9147,6 +9147,7 @@ jobs:
               int    numSteps;   // 1..32
               int    channel;    // 0..15
               int    slide;      // 0..127 (Helm StepSequencerSection::smoothing_)
+              int    scale;      // 0 = Default(Piano), 1 = Major, 2 = Minor, 3 = Dorian, 4 = Arabic, 5 = Kumoi
 
               int    semitone[kMaxSteps]; // -12..+12
               int    octave[kMaxSteps];   // -2..+2
@@ -9186,6 +9187,7 @@ jobs:
                   numSteps    = 16;
                   channel     = 0;
                   slide       = 0;
+                  scale       = 0;
                   currentStep = 0;
                   phaseSteps  = 0.0;
                   rootNote    = -1;
@@ -9323,11 +9325,13 @@ jobs:
           cat > src/UI/SeqPanel.h <<'SEQUEOF'
           #pragma once
           // SeqPanel.h - ZYNNM XT SEQUENCE tab > SEQUENCER sub-tab
-          // Uses Helm GraphicalStepSequencer & StepSequencerSection math (zero JUCE/mopo) + Eclipsis 32-step grid
+          // Helm GraphicalStepSequencer & StepSequencerSection math (zero JUCE/mopo) + Eclipsis 32-step grid
+          // + Black-key row shading, Scale row highlighting (Major/Minor/Dorian/Arabic/Kumoi), and .seq pattern Save/Load
 
           #include <FL/Fl.H>
           #include <FL/Fl_Box.H>
           #include <FL/Fl_Button.H>
+          #include <FL/Fl_File_Chooser.H>
           #include <FL/Fl_Group.H>
           #include <FL/Fl_Menu_Item.H>
           #include <FL/fl_draw.H>
@@ -9335,6 +9339,7 @@ jobs:
           #include <cstdio>
           #include <cstdlib>
           #include <cstring>
+          #include <string>
           #include "Fl_Osc_Pane.H"
           #include "Fl_Osc_Widget.H"
           #include "Fl_Osc_Check.H"
@@ -9355,16 +9360,17 @@ jobs:
               int oct[32];
               int gate[32];
               int num_steps_;
+              int scale_;        // 0=Default(Piano), 1=Major, 2=Minor, 3=Dorian, 4=Arabic, 5=Kumoi
               int last_step_;
               int highlighted_step_;
               int last_edit_x_;
               int last_edit_y_;
-              int dragZone_; // 0=semi, 1=oct, 2=gate
+              int dragZone_;     // 0=semi, 1=oct, 2=gate
               bool show_feedback_;
 
               SeqGridWidget(int X, int Y, int W, int H)
                   : Fl_Widget(X, Y, W, H), Fl_Osc_Widget(this),
-                    num_steps_(16), last_step_(-1), highlighted_step_(-1),
+                    num_steps_(16), scale_(0), last_step_(-1), highlighted_step_(-1),
                     last_edit_x_(0), last_edit_y_(0), dragZone_(-1), show_feedback_(true)
               {
                   for(int i = 0; i < 32; ++i) {
@@ -9384,6 +9390,35 @@ jobs:
               {
                   oscRegister("Pseq_steps");
                   oscRegister("Pseq_cur_step");
+                  oscRegister("Pseq_scale");
+                  char p[48];
+                  for(int i = 0; i < 32; ++i) {
+                      std::snprintf(p, sizeof(p), "Pseq_semi%d", i); oscRegister(p);
+                      std::snprintf(p, sizeof(p), "Pseq_oct%d", i);  oscRegister(p);
+                      std::snprintf(p, sizeof(p), "Pseq_gate%d", i); oscRegister(p);
+                  }
+              }
+
+              static bool isBlackKey(int semiVal)
+              {
+                  int pc = ((semiVal % 12) + 12) % 12;
+                  return (pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10);
+              }
+
+              static bool isInScale(int scaleIdx, int semiVal)
+              {
+                  if(scaleIdx <= 0) return false;
+                  int pc = ((semiVal % 12) + 12) % 12;
+                  static const unsigned short kMasks[6] = {
+                      0x0FFF, // 0: Default (unused here)
+                      0x0AB5, // 1: C Major  {0,2,4,5,7,9,11} -> bits 0,2,4,5,7,9,11
+                      0x05AD, // 2: C Minor  {0,2,3,5,7,8,10} -> bits 0,2,3,5,7,8,10
+                      0x06AD, // 3: C Dorian {0,2,3,5,7,9,10} -> bits 0,2,3,5,7,9,10
+                      0x09B3, // 4: C Arabic {0,1,4,5,7,8,11} -> bits 0,1,4,5,7,8,11
+                      0x028D  // 5: C Kumoi  {0,2,3,7,9}      -> bits 0,2,3,7,9
+                  };
+                  if(scaleIdx >= 6) return false;
+                  return ((kMasks[scaleIdx] >> pc) & 1) != 0;
               }
 
               void showRealtimeFeedback(bool show_feedback = true)
@@ -9452,24 +9487,53 @@ jobs:
 
               void OSC_value(int v, const char *name) override
               {
-                  if(name && std::strstr(name, "Pseq_cur_step")) {
+                  if(!name) return;
+                  if(std::strstr(name, "Pseq_cur_step")) {
                       if(v != last_step_) {
                           last_step_ = v;
                           redraw();
                       }
                       return;
                   }
-                  if(v < 1) v = 1;
-                  if(v > 32) v = 32;
-                  num_steps_ = v;
-                  redraw();
+                  if(std::strstr(name, "Pseq_scale")) {
+                      scale_ = (v < 0) ? 0 : ((v > 5) ? 5 : v);
+                      redraw();
+                      return;
+                  }
+                  if(const char *p = std::strstr(name, "Pseq_semi")) {
+                      int idx = std::atoi(p + 9);
+                      if(idx >= 0 && idx < 32) { semi[idx] = v; redraw(); }
+                      return;
+                  }
+                  if(const char *p = std::strstr(name, "Pseq_oct")) {
+                      int idx = std::atoi(p + 8);
+                      if(idx >= 0 && idx < 32) { oct[idx] = v; redraw(); }
+                      return;
+                  }
+                  if(const char *p = std::strstr(name, "Pseq_gate")) {
+                      int idx = std::atoi(p + 9);
+                      if(idx >= 0 && idx < 32) { gate[idx] = v; redraw(); }
+                      return;
+                  }
+                  if(std::strstr(name, "Pseq_steps")) {
+                      if(v < 1) v = 1;
+                      if(v > 32) v = 32;
+                      num_steps_ = v;
+                      redraw();
+                  }
               }
 
               void update() override
               {
-                  if(osc) {
-                      oscWrite("Pseq_steps", "");
-                      oscWrite("Pseq_cur_step", "");
+                  if(!osc) return;
+                  oscWrite("Pseq_steps", "");
+                  oscWrite("Pseq_cur_step", "");
+                  oscWrite("Pseq_scale", "");
+                  char p[48];
+                  for(int i = 0; i < 32; ++i) {
+                      std::snprintf(p, sizeof(p), "Pseq_semi%d", i); oscWrite(p, "");
+                      std::snprintf(p, sizeof(p), "Pseq_oct%d", i);  oscWrite(p, "");
+                      std::snprintf(p, sizeof(p), "Pseq_gate%d", i); oscWrite(p, "");
                   }
               }
 
@@ -9581,9 +9645,30 @@ jobs:
                           fl_color(active ? fl_rgb_color(16, 52, 62) : fl_rgb_color(12, 24, 34));
                       fl_rectf(sx, Y, sw - 1, bodyH);
 
+                      // 25 semitone rows (+12 down to -12): black-key default shade + scale row highlight
+                      for(int rowIdx = 0; rowIdx < 25; ++rowIdx) {
+                          const int rowSemi = 12 - rowIdx;
+                          const int ry0 = Y + (rowIdx * semiH) / 25;
+                          const int ry1 = Y + ((rowIdx + 1) * semiH) / 25;
+                          const bool blk = isBlackKey(rowSemi);
+                          const bool inSc = isInScale(scale_, rowSemi);
+
+                          if(inSc) {
+                              if(blk)
+                                  fl_color(active ? fl_rgb_color(18, 86, 98) : fl_rgb_color(14, 48, 58));
+                              else
+                                  fl_color(active ? fl_rgb_color(26, 108, 118) : fl_rgb_color(18, 56, 66));
+                              fl_rectf(sx, ry0, sw - 1, ry1 - ry0);
+                          } else if(blk) {
+                              // Default distinct shade for black-key rows
+                              fl_color(active ? fl_rgb_color(10, 32, 44) : fl_rgb_color(8, 18, 28));
+                              fl_rectf(sx, ry0, sw - 1, ry1 - ry0);
+                          }
+                      }
+
                       // Zero-line reference in semitone grid
                       const int zeroY = Y + (12 * semiH) / 25;
-                      fl_color(fl_rgb_color(32, 72, 82));
+                      fl_color(fl_rgb_color(44, 96, 108));
                       fl_line(sx, zeroY, sx + sw - 1, zeroY);
 
                       // Semitone cell (25 rows: +12 down to -12)
@@ -9642,6 +9727,13 @@ jobs:
           {
           public:
               SeqGridWidget *grid;
+              Fl_Osc_Choice *scaleChoice;
+              Fl_Osc_Counter *stepsCounter;
+              Fl_Osc_Choice *rateChoice;
+              Fl_Osc_Choice *syncChoice;
+              Fl_Osc_Choice *retrigChoice;
+              Fl_Osc_Slider *freqSlider;
+              Fl_Osc_Slider *slideSlider;
 
               SeqPanel(int X, int Y, int W, int H, Fl_Osc_Interface *osc_)
                   : Fl_Osc_Group(X, Y, W, H)
@@ -9677,53 +9769,53 @@ jobs:
                   static const Fl_Menu_Item syncs[] = {
                       {"Tempo"}, {"Free Hz"}, {0}
                   };
-                  Fl_Osc_Choice *syc = new Fl_Osc_Choice(sx + 114, sy, sideW - 114, 22);
-                  syc->textsize(11);
-                  syc->menu(syncs);
-                  syc->init("Pseq_sync", 0);
+                  syncChoice = new Fl_Osc_Choice(sx + 114, sy, sideW - 114, 22);
+                  syncChoice->textsize(11);
+                  syncChoice->menu(syncs);
+                  syncChoice->init("Pseq_sync", 0);
                   sy += 26;
 
                   static const Fl_Menu_Item rates[] = {
                       {"1/1"}, {"1/2"}, {"1/4"}, {"1/4T"}, {"1/8"}, {"1/8T"},
                       {"1/16"}, {"1/16T"}, {"1/32"}, {"1/64"}, {0}
                   };
-                  Fl_Osc_Choice *rt = new Fl_Osc_Choice(sx + 48, sy, 82, 22, "Rate");
-                  rt->align(FL_ALIGN_LEFT);
-                  rt->labelsize(11);
-                  rt->textsize(11);
-                  rt->menu(rates);
-                  rt->init("Pseq_rate", 0);
+                  rateChoice = new Fl_Osc_Choice(sx + 48, sy, 82, 22, "Rate");
+                  rateChoice->align(FL_ALIGN_LEFT);
+                  rateChoice->labelsize(11);
+                  rateChoice->textsize(11);
+                  rateChoice->menu(rates);
+                  rateChoice->init("Pseq_rate", 0);
 
-                  Fl_Osc_Counter *steps = new Fl_Osc_Counter(sx + 168, sy, sideW - 168, 22, "Steps");
-                  steps->align(FL_ALIGN_LEFT);
-                  steps->labelsize(11);
-                  steps->textsize(11);
-                  steps->bounds(1, 32);
-                  steps->step(1);
-                  steps->lstep(4);
-                  steps->value(16);
-                  steps->init("Pseq_steps", 'i', 0);
-                  steps->callback(steps_cb, this);
+                  stepsCounter = new Fl_Osc_Counter(sx + 168, sy, sideW - 168, 22, "Steps");
+                  stepsCounter->align(FL_ALIGN_LEFT);
+                  stepsCounter->labelsize(11);
+                  stepsCounter->textsize(11);
+                  stepsCounter->bounds(1, 32);
+                  stepsCounter->step(1);
+                  stepsCounter->lstep(4);
+                  stepsCounter->value(16);
+                  stepsCounter->init("Pseq_steps", 'i', 0);
+                  stepsCounter->callback(steps_cb, this);
                   sy += 26;
 
                   static const Fl_Menu_Item retrigs[] = {
                       {"Off"}, {"Note On"}, {"Loop"}, {0}
                   };
-                  Fl_Osc_Choice *ret = new Fl_Osc_Choice(sx + 48, sy, 82, 22, "Retrig");
-                  ret->align(FL_ALIGN_LEFT);
-                  ret->labelsize(11);
-                  ret->textsize(11);
-                  ret->menu(retrigs);
-                  ret->init("Pseq_retrigger", 0);
+                  retrigChoice = new Fl_Osc_Choice(sx + 48, sy, 82, 22, "Retrig");
+                  retrigChoice->align(FL_ALIGN_LEFT);
+                  retrigChoice->labelsize(11);
+                  retrigChoice->textsize(11);
+                  retrigChoice->menu(retrigs);
+                  retrigChoice->init("Pseq_retrigger", 0);
 
-                  Fl_Osc_Slider *frq = new Fl_Osc_Slider(sx + 168, sy + 2, sideW - 168, SEQ_TEXT_HEIGHT, "Hz");
-                  frq->type(FL_HORIZONTAL);
-                  frq->align(FL_ALIGN_LEFT);
-                  frq->labelsize(11);
-                  frq->bounds(1, 200);
-                  frq->step(1);
-                  frq->init("Pseq_freq", 'i');
-                  sy += 28;
+                  freqSlider = new Fl_Osc_Slider(sx + 168, sy + 2, sideW - 168, SEQ_TEXT_HEIGHT, "Hz");
+                  freqSlider->type(FL_HORIZONTAL);
+                  freqSlider->align(FL_ALIGN_LEFT);
+                  freqSlider->labelsize(11);
+                  freqSlider->bounds(1, 200);
+                  freqSlider->step(1);
+                  freqSlider->init("Pseq_freq", 'i');
+                  sy += 26;
 
                   // SEMITONE section
                   Fl_Box *sh = new Fl_Box(sx, sy, sideW, 16, "SEMITONE");
@@ -9733,6 +9825,18 @@ jobs:
                   sh->labelcolor(fl_rgb_color(0, 215, 120));
                   sh->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT);
                   sy += 18;
+
+                  static const Fl_Menu_Item scales[] = {
+                      {"Default (Piano)"}, {"C Major"}, {"C Minor"}, {"C Dorian"}, {"C Arabic"}, {"C Kumoi"}, {0}
+                  };
+                  scaleChoice = new Fl_Osc_Choice(sx + 48, sy, sideW - 48, 22, "Scale");
+                  scaleChoice->align(FL_ALIGN_LEFT);
+                  scaleChoice->labelsize(11);
+                  scaleChoice->textsize(11);
+                  scaleChoice->menu(scales);
+                  scaleChoice->init("Pseq_scale", 0);
+                  scaleChoice->callback(scale_cb, this);
+                  sy += 26;
 
                   Fl_Button *rSemi = new Fl_Button(sx, sy, 76, 22, "Random");
                   rSemi->labelsize(11);
@@ -9746,7 +9850,7 @@ jobs:
                   Fl_Button *cSemi = new Fl_Button(sx + 151, sy, sideW - 151, 22, "Reset 0");
                   cSemi->labelsize(11);
                   cSemi->callback(clr_semi_cb, this);
-                  sy += 28;
+                  sy += 26;
 
                   // OCTAVE section
                   Fl_Box *oh = new Fl_Box(sx, sy, sideW, 16, "OCTAVE");
@@ -9766,7 +9870,7 @@ jobs:
                   Fl_Button *cOct = new Fl_Button(sx + 104, sy, sideW - 104, 22, "Reset 0");
                   cOct->labelsize(11);
                   cOct->callback(clr_oct_cb, this);
-                  sy += 28;
+                  sy += 26;
 
                   // GATE / DYNAMICS section
                   Fl_Box *gh = new Fl_Box(sx, sy, sideW, 16, "GATE / DYNAMICS");
@@ -9783,15 +9887,32 @@ jobs:
                   Fl_Button *fGate = new Fl_Button(sx + 114, sy, sideW - 114, 22, "All 100%");
                   fGate->labelsize(11);
                   fGate->callback(full_gate_cb, this);
-                  sy += 28;
+                  sy += 26;
 
-                  Fl_Osc_Slider *sl = new Fl_Osc_Slider(sx, sy, sideW, SEQ_TEXT_HEIGHT, "Slide");
-                  sl->type(FL_HORIZONTAL);
-                  sl->align(FL_ALIGN_BOTTOM_LEFT);
-                  sl->labelsize(11);
-                  sl->bounds(0, 127);
-                  sl->step(1);
-                  sl->init("Pseq_slide", 'i');
+                  slideSlider = new Fl_Osc_Slider(sx, sy, sideW, SEQ_TEXT_HEIGHT, "Slide");
+                  slideSlider->type(FL_HORIZONTAL);
+                  slideSlider->align(FL_ALIGN_BOTTOM_LEFT);
+                  slideSlider->labelsize(11);
+                  slideSlider->bounds(0, 127);
+                  slideSlider->step(1);
+                  slideSlider->init("Pseq_slide", 'i');
+                  sy += 34;
+
+                  // PATTERN FILE (.seq) section
+                  Fl_Box *fh = new Fl_Box(sx, sy, sideW, 16, "PATTERN FILE (.seq)");
+                  fh->box(FL_NO_BOX);
+                  fh->labelfont(FL_HELVETICA_BOLD);
+                  fh->labelsize(11);
+                  fh->labelcolor(fl_rgb_color(0, 215, 120));
+                  fh->align(FL_ALIGN_INSIDE | FL_ALIGN_LEFT);
+                  sy += 18;
+
+                  Fl_Button *saveSeq = new Fl_Button(sx, sy, 110, 22, "Save .seq");
+                  saveSeq->labelsize(11);
+                  saveSeq->callback(save_seq_cb, this);
+                  Fl_Button *loadSeq = new Fl_Button(sx + 114, sy, sideW - 114, 22, "Load .seq");
+                  loadSeq->labelsize(11);
+                  loadSeq->callback(load_seq_cb, this);
 
                   end();
               }
@@ -9804,12 +9925,31 @@ jobs:
                   p->grid->num_steps_ = (int)c->value();
                   p->grid->redraw();
               }
+              static void scale_cb(Fl_Widget *w, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  Fl_Osc_Choice *c = static_cast<Fl_Osc_Choice*>(w);
+                  p->grid->scale_ = c->value();
+                  p->grid->redraw();
+              }
               static void rand_semi_cb(Fl_Widget *, void *d)
               {
                   SeqPanel *p = static_cast<SeqPanel*>(d);
-                  static const int kumoi[5] = {0, 2, 3, 7, 9};
-                  for(int i = 0; i < 32; ++i)
-                      p->grid->setSemi(i, kumoi[std::rand() % 5] + (std::rand() % 2) * 12);
+                  static const int major[7]  = {0, 2, 4, 5, 7, 9, 11};
+                  static const int minor[7]  = {0, 2, 3, 5, 7, 8, 10};
+                  static const int dorian[7] = {0, 2, 3, 5, 7, 9, 10};
+                  static const int arabic[7] = {0, 1, 4, 5, 7, 8, 11};
+                  static const int kumoi[5]  = {0, 2, 3, 7, 9};
+                  const int sc = p->grid->scale_;
+                  for(int i = 0; i < 32; ++i) {
+                      int note = 0;
+                      if(sc == 1)      note = major[std::rand() % 7];
+                      else if(sc == 2) note = minor[std::rand() % 7];
+                      else if(sc == 3) note = dorian[std::rand() % 7];
+                      else if(sc == 4) note = arabic[std::rand() % 7];
+                      else             note = kumoi[std::rand() % 5];
+                      p->grid->setSemi(i, note + (std::rand() % 2) * 12 - 12 * (std::rand() % 2));
+                  }
               }
               static void shift_semi_l_cb(Fl_Widget *, void *d)
               {
@@ -9866,6 +10006,82 @@ jobs:
               {
                   SeqPanel *p = static_cast<SeqPanel*>(d);
                   for(int i = 0; i < 32; ++i) p->grid->setGate(i, 100);
+              }
+              static void save_seq_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  const char *fn = fl_file_chooser("Save Sequence Pattern (.seq)", "*.seq", "arp triangle.seq", 0);
+                  if(!fn || !*fn) return;
+                  std::string path(fn);
+                  if(path.size() < 4 || path.substr(path.size() - 4) != ".seq")
+                      path += ".seq";
+                  FILE *f = std::fopen(path.c_str(), "w");
+                  if(!f) return;
+                  std::fprintf(f, "ZYNSEQ 1\n");
+                  std::fprintf(f, "steps %d\n", p->grid->num_steps_);
+                  std::fprintf(f, "rate %d\n", p->rateChoice ? p->rateChoice->value() : 6);
+                  std::fprintf(f, "sync %d\n", p->syncChoice ? p->syncChoice->value() : 0);
+                  std::fprintf(f, "freq %d\n", p->freqSlider ? (int)p->freqSlider->value() : 40);
+                  std::fprintf(f, "retrigger %d\n", p->retrigChoice ? p->retrigChoice->value() : 1);
+                  std::fprintf(f, "slide %d\n", p->slideSlider ? (int)p->slideSlider->value() : 0);
+                  std::fprintf(f, "scale %d\n", p->grid->scale_);
+                  for(int i = 0; i < 32; ++i)
+                      std::fprintf(f, "%d %d %d\n", p->grid->semi[i], p->grid->oct[i], p->grid->gate[i]);
+                  std::fclose(f);
+              }
+              static void load_seq_cb(Fl_Widget *, void *d)
+              {
+                  SeqPanel *p = static_cast<SeqPanel*>(d);
+                  const char *fn = fl_file_chooser("Load Sequence Pattern (.seq)", "*.seq", "", 0);
+                  if(!fn || !*fn) return;
+                  FILE *f = std::fopen(fn, "r");
+                  if(!f) return;
+                  char hdr[64] = {0};
+                  int ver = 0;
+                  if(std::fscanf(f, "%63s %d", hdr, &ver) == 2 && std::strcmp(hdr, "ZYNSEQ") == 0) {
+                      int st = 16, rt = 6, sy = 0, fq = 40, ret = 1, sl = 0, sc = 0;
+                      char key[64] = {0};
+                      int val = 0;
+                      for(int k = 0; k < 7; ++k) {
+                          if(std::fscanf(f, "%63s %d", key, &val) != 2) break;
+                          if(std::strcmp(key, "steps") == 0) st = val;
+                          else if(std::strcmp(key, "rate") == 0) rt = val;
+                          else if(std::strcmp(key, "sync") == 0) sy = val;
+                          else if(std::strcmp(key, "freq") == 0) fq = val;
+                          else if(std::strcmp(key, "retrigger") == 0) ret = val;
+                          else if(std::strcmp(key, "slide") == 0) sl = val;
+                          else if(std::strcmp(key, "scale") == 0) sc = val;
+                      }
+                      if(st < 1) st = 1;
+                      if(st > 32) st = 32;
+                      p->grid->num_steps_ = st;
+                      p->grid->scale_ = (sc < 0) ? 0 : ((sc > 5) ? 5 : sc);
+                      p->oscWrite("Pseq_steps", "i", st);
+                      p->oscWrite("Pseq_rate", "i", rt);
+                      p->oscWrite("Pseq_sync", "i", sy);
+                      p->oscWrite("Pseq_freq", "i", fq);
+                      p->oscWrite("Pseq_retrigger", "i", ret);
+                      p->oscWrite("Pseq_slide", "i", sl);
+                      p->oscWrite("Pseq_scale", "i", p->grid->scale_);
+                      if(p->stepsCounter) p->stepsCounter->value(st);
+                      if(p->rateChoice)   p->rateChoice->value(rt);
+                      if(p->syncChoice)   p->syncChoice->value(sy);
+                      if(p->freqSlider)   p->freqSlider->value(fq);
+                      if(p->retrigChoice) p->retrigChoice->value(ret);
+                      if(p->slideSlider)  p->slideSlider->value(sl);
+                      if(p->scaleChoice)  p->scaleChoice->value(p->grid->scale_);
+
+                      for(int i = 0; i < 32; ++i) {
+                          int sm = 0, oc = 0, gt = 100;
+                          if(std::fscanf(f, "%d %d %d", &sm, &oc, &gt) == 3) {
+                              p->grid->setSemi(i, sm);
+                              p->grid->setOct(i, oc);
+                              p->grid->setGate(i, gt);
+                          }
+                      }
+                      p->grid->redraw();
+                  }
+                  std::fclose(f);
               }
           };
           SEQUEOF
@@ -10006,6 +10222,15 @@ jobs:
                '                d.broadcast(d.loc, "i", M->seq.retrigger);\n'
                '            }\n'
                '        }},\n'
+               '    {"Pseq_scale::i", rProp(parameter) rLinear(0,5) rDefault(0) rDoc("Sequencer Scale"), 0,\n'
+               '        [](const char *m, RtData &d) {\n'
+               '            Master *M = (Master*)d.obj;\n'
+               '            if(rtosc_narguments(m)==0) d.reply(d.loc, "i", M->seq.scale);\n'
+               '            else if(rtosc_narguments(m)==1 && rtosc_type(m,0)==\'i\') {\n'
+               '                M->seq.scale = limit<int>(rtosc_argument(m,0).i, 0, 5);\n'
+               '                d.broadcast(d.loc, "i", M->seq.scale);\n'
+               '            }\n'
+               '        }},\n'
                '    {"Pseq_cur_step::i", rProp(read-only) rDoc("Sequencer Current Step"), 0,\n'
                '        [](const char *m, RtData &d) {\n'
                '            Master *M = (Master*)d.obj;\n'
@@ -10025,6 +10250,104 @@ jobs:
           sub1(C, '    modTick((double)synth.buffersize / (double)synth.samplerate);\n',
                '    modTick((double)synth.buffersize / (double)synth.samplerate);\n'
                '    seq.tick((double)synth.buffersize / (double)synth.samplerate, (arpHostBpm > 1.0) ? arpHostBpm : (double)Parp_bpm);\n')
+
+          # Save/Load ARPEGGIATOR and SEQUENCER inside .xmz (Master::add2XML / Master::getfromXML)
+          sub1(C,
+               '        xml.beginbranch("EFFECT");\n'
+               '        insefx[nefx]->add2XML(xml);\n'
+               '        xml.endbranch();\n'
+               '        xml.endbranch();\n'
+               '    }\n'
+               '\n'
+               '    xml.endbranch();\n'
+               '}\n',
+               '        xml.beginbranch("EFFECT");\n'
+               '        insefx[nefx]->add2XML(xml);\n'
+               '        xml.endbranch();\n'
+               '        xml.endbranch();\n'
+               '    }\n'
+               '\n'
+               '    xml.endbranch();\n'
+               '    xml.beginbranch("ARPEGGIATOR");\n'
+               '    xml.addparbool("enabled", Parp_enabled);\n'
+               '    xml.addpar("interval", Parp_interval);\n'
+               '    xml.addpar("step", Parp_step);\n'
+               '    xml.addpar("octaves", Parp_octaves);\n'
+               '    xml.addpar("channel", Parp_channel);\n'
+               '    xml.addpar("bpm", Parp_bpm);\n'
+               '    xml.endbranch();\n'
+               '    xml.beginbranch("SEQUENCER");\n'
+               '    xml.addparbool("enabled", seq.enabled);\n'
+               '    xml.addpar("rate", seq.rate);\n'
+               '    xml.addpar("sync", seq.sync);\n'
+               '    xml.addpar("freq_x10", (int)(seq.frequency * 10.0 + 0.5));\n'
+               '    xml.addpar("retrigger", seq.retrigger);\n'
+               '    xml.addpar("num_steps", seq.numSteps);\n'
+               '    xml.addpar("channel", seq.channel);\n'
+               '    xml.addpar("slide", seq.slide);\n'
+               '    xml.addpar("scale", seq.scale);\n'
+               '    for(int i = 0; i < ZynSeq::kMaxSteps; ++i) {\n'
+               '        xml.beginbranch("STEP", i);\n'
+               '        xml.addpar("semi", seq.semitone[i]);\n'
+               '        xml.addpar("oct", seq.octave[i]);\n'
+               '        xml.addpar("gate", seq.gate[i]);\n'
+               '        xml.endbranch();\n'
+               '    }\n'
+               '    xml.endbranch();\n'
+               '}\n')
+
+          sub1(C,
+               '            if(xml.enterbranch("EFFECT")) {\n'
+               '                insefx[nefx]->getfromXML(xml);\n'
+               '                xml.exitbranch();\n'
+               '            }\n'
+               '            xml.exitbranch();\n'
+               '        }\n'
+               '\n'
+               '        xml.exitbranch();\n'
+               '    }\n'
+               '}\n',
+               '            if(xml.enterbranch("EFFECT")) {\n'
+               '                insefx[nefx]->getfromXML(xml);\n'
+               '                xml.exitbranch();\n'
+               '            }\n'
+               '            xml.exitbranch();\n'
+               '        }\n'
+               '\n'
+               '        xml.exitbranch();\n'
+               '    }\n'
+               '    if(xml.enterbranch("ARPEGGIATOR")) {\n'
+               '        Parp_enabled  = xml.getparbool("enabled", Parp_enabled);\n'
+               '        Parp_interval = xml.getpar("interval", Parp_interval, 0, 9);\n'
+               '        Parp_step     = xml.getpar("step", Parp_step, -3, 3);\n'
+               '        Parp_octaves  = xml.getpar("octaves", Parp_octaves, 1, 4);\n'
+               '        Parp_channel  = xml.getpar("channel", Parp_channel, 0, 15);\n'
+               '        Parp_bpm      = xml.getpar("bpm", Parp_bpm, 20, 300);\n'
+               '        arpSync();\n'
+               '        xml.exitbranch();\n'
+               '    }\n'
+               '    if(xml.enterbranch("SEQUENCER")) {\n'
+               '        seq.allNotesOff();\n'
+               '        seq.enabled   = xml.getparbool("enabled", seq.enabled);\n'
+               '        seq.rate      = xml.getpar("rate", seq.rate, 0, 9);\n'
+               '        seq.sync      = xml.getpar("sync", seq.sync, 0, 1);\n'
+               '        seq.frequency = (double)xml.getpar("freq_x10", (int)(seq.frequency * 10.0 + 0.5), 1, 200) / 10.0;\n'
+               '        seq.retrigger = xml.getpar("retrigger", seq.retrigger, 0, 2);\n'
+               '        seq.numSteps  = xml.getpar("num_steps", seq.numSteps, 1, 32);\n'
+               '        seq.channel   = xml.getpar("channel", seq.channel, 0, 15);\n'
+               '        seq.slide     = xml.getpar("slide", seq.slide, 0, 127);\n'
+               '        seq.scale     = xml.getpar("scale", seq.scale, 0, 5);\n'
+               '        for(int i = 0; i < ZynSeq::kMaxSteps; ++i) {\n'
+               '            if(xml.enterbranch("STEP", i)) {\n'
+               '                seq.semitone[i] = xml.getpar("semi", seq.semitone[i], -12, 12);\n'
+               '                seq.octave[i]   = xml.getpar("oct", seq.octave[i], -2, 2);\n'
+               '                seq.gate[i]     = xml.getpar("gate", seq.gate[i], 0, 100);\n'
+               '                xml.exitbranch();\n'
+               '            }\n'
+               '        }\n'
+               '        xml.exitbranch();\n'
+               '    }\n'
+               '}\n')
 
           sub1(C, 'void Master::arpSink(void *user, const ZynArp::MidiEvent &ev)\n',
                'void Master::seqSink(void *user, const ZynSeq::MidiEvent &ev)\n'
