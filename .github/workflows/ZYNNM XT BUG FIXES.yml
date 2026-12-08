@@ -1,4 +1,4 @@
-name: Build Windows 32-bit (stage 41, Filter OSC sync + SubSynth Enabled fix + Oscilloscope redraw + ModernKnob tooltip readout)
+name: Build Windows 32-bit (stage 50, Sequencer + XMZ/.seq + Scale Highlight + MiddleWare & VST Teardown Fixes)
 # stage 36 — adds the SEQUENCE tab with an ARPEGGIATOR sub tab (Enable, step length, direction, octaves, MIDI channel, tempo). Header only (ArpPanel.h), no new .cpp.
 # stage 35 — adds the ZynArp arpeggiator to the engine (ZynArp.h must be in the repository, next to the .tar.bz2): every MIDI input
 # goes through Master::noteOn/noteOff, the clock ticks in Master::AudioOut, the VST takes the tempo of the host (default 120).
@@ -8995,7 +8995,7 @@ jobs:
                '    assert(msg && *msg && strrchr(msg, \'/\')[1]);\n',
                '    const char *zslash = msg ? strrchr(msg, \'/\') : NULL;\n'
                '    if(!msg || !*msg || !zslash || !zslash[1]) {\n'
-               '        fprintf(stderr, "[OSC] ignored malformed msg: \'%s\'\n", msg ? msg : "(null)");\n'
+               '        fprintf(stderr, "[OSC] ignored malformed msg: %s\\n", msg ? msg : "null");\n'
                '        return;\n'
                '    }\n')
 
