@@ -1,4 +1,4 @@
-name: Build Windows 32-bit (stage 45 - plugin unload abort fix, own middleware thread, no scan hang, unload log markers)
+name: Build Windows 32-bit (stage 41, Filter OSC sync + SubSynth Enabled fix + Oscilloscope redraw + ModernKnob tooltip readout)
 # stage 36 — adds the SEQUENCE tab with an ARPEGGIATOR sub tab (Enable, step length, direction, octaves, MIDI channel, tempo). Header only (ArpPanel.h), no new .cpp.
 # stage 35 — adds the ZynArp arpeggiator to the engine (ZynArp.h must be in the repository, next to the .tar.bz2): every MIDI input
 # goes through Master::noteOn/noteOff, the clock ticks in Master::AudioOut, the VST takes the tempo of the host (default 120).
@@ -8990,198 +8990,18 @@ jobs:
                '    }\n\n'
                '    intptr_t vst_dispatcher(')
 
+          # 3. MiddleWare.cpp: guard handleMsg against trailing-slash/empty OSC paths instead of assert-aborting
+          sub1('src/Misc/MiddleWare.cpp',
+               '    assert(msg && *msg && strrchr(msg, \'/\')[1]);\n',
+               '    const char *zslash = msg ? strrchr(msg, \'/\') : NULL;\n'
+               '    if(!msg || !*msg || !zslash || !zslash[1]) {\n'
+               '        fprintf(stderr, "[OSC] ignored malformed msg: \'%s\'\n", msg ? msg : "(null)");\n'
+               '        return;\n'
+               '    }\n')
+
           print('stage 44 teardown fixes applied')
           PYEOF
 
-      - name: "Stage 45 (Fix plugin unload abort: own Win32 middleware thread instead of a detached one, no loader-lock hang, unload log markers, abort stack trace)"
-        run: |
-          cd zynaddsubfx-3.0.3
-          python3 - <<'PYEOF'
-          import re
-          def rd(p):
-              return open(p).read()
-          def wr(p, s):
-              open(p, 'w').write(s)
-          def sub1(path, old, new, n=1):
-              s = rd(path)
-              c = s.count(old)
-              assert c == n, (path, old[:80], c)
-              wr(path, s.replace(old, new))
-
-          # ROOT CAUSE (unload crash): DPF starts the middleware thread DETACHED and the thread clears its own "running" handle
-          # BEFORE it has really returned. stopThread(-1) therefore returns while the thread is still executing its last
-          # instructions (return, pthread exit, TLS clean-up) INSIDE this DLL. FL unloads the DLL right after effClose, so those
-          # instructions run in memory that is gone: "This application has requested the Runtime to terminate it in an unusual
-          # way", and nothing is logged because the DLL is already unloaded. A real Win32 thread that is JOINED cannot do that:
-          # WaitForSingleObject on a thread handle returns only after the thread has completely ended.
-          Z = 'src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp'
-          s = rd(Z)
-          a = s.index('class MiddleWareThread : public Thread')
-          endmark = 'DISTRHO_DECLARE_NON_COPY_CLASS(MiddleWareThread)\n};\n'
-          b = s.index(endmark, a) + len(endmark)
-          old_cls = s[a:b]
-          NEW = r'''#ifdef _WIN32
-          class MiddleWareThread
-          {
-          public:
-                class ScopedStopper
-                {
-                public:
-                    ScopedStopper(MiddleWareThread& mwt) noexcept
-                        : wasRunning(mwt.isThreadRunning()),
-                          thread(mwt),
-                          middleware(mwt.middleware)
-                    {
-                        if (wasRunning)
-                            thread.stop();
-                    }
-
-                    ~ScopedStopper() noexcept
-                    {
-                        if (wasRunning)
-                            thread.start(middleware);
-                    }
-
-                    void updateMiddleWare(zyn::MiddleWare* const mw) noexcept
-                    {
-                        middleware = mw;
-                    }
-
-                private:
-                    const bool wasRunning;
-                    MiddleWareThread& thread;
-                    zyn::MiddleWare* middleware;
-
-                    DISTRHO_PREVENT_HEAP_ALLOCATION
-                    DISTRHO_DECLARE_NON_COPY_CLASS(ScopedStopper)
-                };
-
-                MiddleWareThread() noexcept
-                    : middleware(nullptr),
-                      stopping(false),
-                      finished(true),
-                      handle(nullptr) {}
-
-                ~MiddleWareThread() noexcept
-                {
-                    stop();
-                }
-
-                bool isThreadRunning() const noexcept
-                {
-                    return handle != nullptr;
-                }
-
-                void start(zyn::MiddleWare* const mw) noexcept
-                {
-                    stop();
-                    stopping.store(false);
-                    finished.store(false);
-                    middleware = mw;
-                    handle = (HANDLE)_beginthreadex(nullptr, 0, &MiddleWareThread::entry, this, 0, nullptr);
-                    if (handle == nullptr) {
-                        finished.store(true);
-                        zyn_plog("MiddleWareThread: could not start the thread");
-                    }
-                }
-
-                // Phase 1: wait for the thread's own "finished" flag (it never needs the loader lock for this).
-                // Phase 2: a SHORT timed join. Outside the loader lock the thread has fully ended at once. If the plugin is being
-                // destroyed from inside the DLL unload (DPF keeps a static plugin instance that dies there) the loader lock is held,
-                // the thread cannot finish exiting, and an INFINITE join would hang the plugin scan forever, so give up after 250 ms.
-                void stop() noexcept
-                {
-                    stopping.store(true);
-                    if (handle != nullptr) {
-                        for (int i = 0; i < 3000 && ! finished.load(); ++i)
-                            Sleep(1);
-                        const DWORD r = WaitForSingleObject(handle, 250);
-                        CloseHandle(handle);
-                        handle = nullptr;
-                        zyn_plog(r == WAIT_OBJECT_0 ? "MiddleWareThread: joined" : "MiddleWareThread: join timed out (loader lock?), continuing");
-                    }
-                    middleware = nullptr;
-                }
-
-          private:
-                static unsigned __stdcall entry(void* self) noexcept
-                {
-                    static_cast<MiddleWareThread*>(self)->run();
-                    return 0;
-                }
-
-                void run() noexcept
-                {
-                    zyn::MiddleWare* const mw = middleware;
-                    while (! stopping.load())
-                    {
-                        try {
-                            if (mw != nullptr && ! stopping.load())
-                                mw->tick();
-                        } catch(...) {}
-
-                        Sleep(1);
-                    }
-                    finished.store(true);
-                }
-
-                zyn::MiddleWare* middleware;
-                std::atomic<bool> stopping;
-                std::atomic<bool> finished;
-                HANDLE handle;
-
-                DISTRHO_DECLARE_NON_COPY_CLASS(MiddleWareThread)
-          };
-          #else
-          ''' + old_cls + '''#endif
-          '''
-          s = s[:a] + NEW + s[b:]
-          wr(Z, s)
-          sub1(Z, '#include <atomic>\n', '#include <atomic>\n#ifdef _WIN32\n#include <process.h>\n#endif\n')
-
-          # log how far the destructor gets (the next plugin log shows where unload stops)
-          sub1(Z, '        if (middlewareThread)\n            middlewareThread->stop();\n        const MutexLocker ml(mutex);\n        _deleteMaster();\n        std::free(defaultState);\n        defaultState = nullptr;\n',
-               '        zyn_plog("~ZynAddSubFX: begin");\n'
-               '        if (middlewareThread)\n            middlewareThread->stop();\n'
-               '        zyn_plog("~ZynAddSubFX: middleware thread joined");\n'
-               '        const MutexLocker ml(mutex);\n        _deleteMaster();\n'
-               '        zyn_plog("~ZynAddSubFX: master and middleware deleted");\n'
-               '        std::free(defaultState);\n        defaultState = nullptr;\n'
-               '        zyn_plog("~ZynAddSubFX: done");\n')
-
-          # DistrhoPluginVST.cpp: stack trace in the abort hooks + a marker when the DLL static destructors run at unload
-          V = 'DPF/distrho/src/DistrhoPluginVST.cpp'
-          sub1(V, 'static void zyn_vst_on_sigabrt(int) {\n',
-               '#ifdef _WIN32\n'
-               'static void zyn_log_stack(const char *why)\n'
-               '{\n'
-               '    void *frames[32];\n'
-               '    USHORT n = RtlCaptureStackBackTrace(0, 32, frames, NULL);\n'
-               '    for(USHORT i = 0; i < n; i++) {\n'
-               '        HMODULE m = NULL;\n'
-               '        char name[MAX_PATH];\n'
-               '        name[0] = 0;\n'
-               '        if(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)frames[i], &m) && m)\n'
-               '            GetModuleFileNameA(m, name, MAX_PATH);\n'
-               '        const char *base = strrchr(name, 0x5C);\n'
-               '        base = base ? base + 1 : name;\n'
-               '        zyn_plog("[ABORT] %s #%u %s +0x%lX", why, (unsigned)i, base, (unsigned long)((char *)frames[i] - (char *)m));\n'
-               '    }\n'
-               '}\n'
-               'struct ZynUnloadMarker { ~ZynUnloadMarker() { zyn_plog("DLL static destructors running (unload)"); } };\n'
-               'static ZynUnloadMarker g_zynUnloadMarker;\n'
-               '#else\n'
-               'static void zyn_log_stack(const char *) {}\n'
-               '#endif\n'
-               'static void zyn_vst_on_sigabrt(int) {\n')
-          sub1(V, '    zyn_plog("[ABORT] SIGABRT in VST dll");\n', '    zyn_plog("[ABORT] SIGABRT in VST dll");\n    zyn_log_stack("SIGABRT");\n')
-          sub1(V, '    signal(SIGABRT, SIG_DFL);\n    abort();\n}\n',
-               '    zyn_log_stack("terminate");\n    signal(SIGABRT, SIG_DFL);\n    abort();\n}\n')
-          sub1(V, '            zyn_plog("effClose: done");\n', '            zyn_plog("effClose: plugin deleted");\n            zyn_plog("effClose: done");\n')
-          print('stage 45 patches applied')
-          PYEOF
-          grep -n "MiddleWareThread: joined\|_beginthreadex\|process.h" src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp | head
-          grep -n "zyn_log_stack\|ZynUnloadMarker" DPF/distrho/src/DistrhoPluginVST.cpp | head
       - name: Configure
         run: |
           cd zynaddsubfx-3.0.3
